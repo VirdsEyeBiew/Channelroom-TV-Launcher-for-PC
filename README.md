@@ -13,15 +13,16 @@ Channelroom targets 64-bit Windows 10 (version 2004 or later) and Windows 11. Lo
 - **My Lists** is for individual movies and shows. Open a title on a website, choose **Add to List**, and pick a list. Choose the same list again to remove the title. You can search your lists and export a copy for backup.
 - **Continue Watching** keeps up to 12 recent playback entries on this PC. Pick one to return to the saved spot, or right-click to remove it. Some players share more information than others, so artwork, timestamps, and resume behavior can vary by site.
 
-## Controls
+**Video playback**  
+These shortcuts work in supported players.
 
-| Where | Control | What it does |
-| --- | --- | --- |
-| Home | Arrow keys or controller D-pad | Move between tiles and controls |
-| Home | Space or controller A | Open the selected item |
-| Website | Home icon | Return to the launcher |
-| Supported video players | Space / F / Esc | Pause or play / enter fullscreen / leave fullscreen |
-| Supported video players | M / C | Toggle mute / toggle available captions |
+| Key | Action |
+| --- | --- |
+| Space | Play or pause |
+| F | Enter fullscreen |
+| Esc | Leave fullscreen |
+| M | Mute or unmute |
+| C | Toggle captions when available |
 
 Move the pointer to the top edge during fullscreen playback to reach the launcher toolbar. Settings opens along the side. From there you can change the wallpaper, adjust the screensaver, or turn off automatic cover downloads.
 
