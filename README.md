@@ -2,9 +2,17 @@
 Channelroom is a TV-friendly Windows launcher that brings streaming websites and desktop apps into one searchable library, specifically for a PC hooked up to a TV. Browse with a mouse, keyboard, or controller, organize movies and shows into custom lists, and pick up where you left off with Continue Watching.
 
 
-Getting started
+# Getting started
 
 Channelroom targets 64-bit Windows 10 (version 2004 or later) and Windows 11. Look under **Assets** on the release you want for the Windows download. For a portable build, extract the whole archive into one folder, then run `Channelroom.exe`. Keep the `runtime` folder beside it. The portable package includes Python and Qt. The built-in browser uses Microsoft Edge WebView2. [GitHub Releases](https://github.com/VirdsEyeBiew/Channelroom-TV-Launcher-for-PC/releases) · [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
+
+## Features
+
+- **Built-in ad blocking.** Channelroom filters requests to known ad domains when you browse websites inside the launcher.
+- **One searchable library.** Find streaming sites, desktop apps, favorites, and recent playback from the home screen.
+- **Continue Watching.** Pick up where you left off on supported players, with room for up to 12 recent movies or episodes.
+- **My Lists.** Save movies and shows across providers, organize them into named lists, and search for a title later.
+- **Couch controls.** Browse with a controller, keyboard, or mouse. Choose your own wallpaper and set when the screensaver starts.
 
 ## Finding something to watch
 
