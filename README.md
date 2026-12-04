@@ -21,7 +21,7 @@ Channelroom targets 64-bit Windows 10 (version 2004 or later) and Windows 11. Lo
 - **My Lists** is for individual movies and shows. Open a title on a website, choose **Add to List**, and pick a list. Choose the same list again to remove the title. You can search your lists and export a copy for backup.
 - **Continue Watching** keeps up to 12 recent playback entries on this PC. Pick one to return to the saved spot, or right-click to remove it. Some players share more information than others, so artwork, timestamps, and resume behavior can vary by site.
 
-**Video playback**  
+# **Video playback**  
 These shortcuts work in supported players.
 
 | Key | Action |
