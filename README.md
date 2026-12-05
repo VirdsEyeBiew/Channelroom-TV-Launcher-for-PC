@@ -60,7 +60,7 @@ The table uses Xbox button names. The launcher shows shortcut icons for the acti
 
 Open **Settings → Controller layout** to change buttons or adjust cursor speed. Apply starts a 15-second trial. Choose **Keep layout** to save it, or wait to get your previous layout back. To recover at any time while using Channelroom, hold the physical **View + Menu** buttons (Back + Start) for three seconds. That restores the default controller bindings and cursor speed. Keyboard shortcuts have their own **Keyboard layout** page.
 
-**Typing from the couch**
+# **Typing from the couch**
 
 Select a search field with the gamepad to bring up the keyboard. Use the D-pad to highlight a key and A to type it. X deletes a character, Start presses Enter, and LB/RB move the caret. LT shifts, RT inserts a space, and L3 toggles Caps. Use **Clear** to empty the field, **Move** to reposition the keyboard, or **Size** to cycle through three sizes. B or Y closes it.
 
