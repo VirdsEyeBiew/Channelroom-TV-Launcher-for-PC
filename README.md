@@ -44,14 +44,16 @@ Use the arrow keys or controller D-pad to move. Press **Space** or **A** on the 
 
 | To do this | Default controller input |
 | --- | --- |
-| Move the highlight / move the pointer / scroll | D-pad / left stick / right stick |
-| Select / open a context menu | Tap A / hold A |
+| Move the highlight / move the pointer / scroll | D-pad / left stick / right stick. Hold D-pad Up or Down to move faster |
+| Select / go back | Tap A / B |
+| Open a tile’s context menu | X or hold A |
 | Open a dropdown and choose an option | A to open, D-pad to move, A to confirm or B to cancel |
-| Open Settings / switch to the website toolbar | Start / View |
+| Toggle Settings / switch to the website toolbar | Menu (Start) / View |
 | Lower or raise the volume | LB / RB. Hold to keep adjusting |
-| Page up or down | LT / RT |
-| Seek during playback | LT or RT for 10 seconds back or forward. Hold to keep seeking |
+| Page up or down while browsing | LT / RT |
+| Seek in supported players | LT or RT for 10 seconds back or forward. Hold to keep seeking |
 | Toggle fullscreen during playback | X |
+| Toggle mute / captions in supported players | Click left stick / click right stick |
 | Open the on-screen keyboard | Y |
 
 The table uses Xbox button names. The launcher shows shortcut icons for the active input device. If you switch from D-pad navigation to the pointer, the cursor starts at the highlighted control. Optional cursor snapping is under **Settings → Behavior**.
@@ -60,7 +62,7 @@ The table uses Xbox button names. The launcher shows shortcut icons for the acti
 
 Open **Settings → Controller layout** to change buttons or adjust cursor speed. Apply starts a 15-second trial. Choose **Keep layout** to save it, or wait to get your previous layout back. To recover at any time while using Channelroom, hold the physical **View + Menu** buttons (Back + Start) for three seconds. That restores the default controller bindings and cursor speed. Keyboard shortcuts have their own **Keyboard layout** page.
 
-# **Typing from the couch**
+**Typing from the couch**
 
 Select a search field with the gamepad to bring up the keyboard. Use the D-pad to highlight a key and A to type it. X deletes a character, Start presses Enter, and LB/RB move the caret. LT shifts, RT inserts a space, and L3 toggles Caps. Use **Clear** to empty the field, **Move** to reposition the keyboard, or **Size** to cycle through three sizes. B or Y closes it.
 
