@@ -2,7 +2,7 @@
 
 Channelroom is a Windows launcher for a PC hooked up to a TV. Pin the sites and apps you use most, grab a controller, and open them from the couch. You can save a movie for Friday night or jump back to the episode you stopped halfway through.
 
-![Channelroom home screen with the library and favorites](docs/images/image.png)
+![Channelroom home screen with the library and favorites](docs/images/library.png)
 
 ## Features
 
@@ -14,7 +14,9 @@ Channelroom is a Windows launcher for a PC hooked up to a TV. Pin the sites and 
 
 ## Getting started
 
-Channelroom targets 64-bit Windows 10 (version 2004 or later) and Windows 11. Look under **Assets** on the release you want for the Windows download. For a portable build, extract the whole archive into one folder, then run `Channelroom.exe`. Keep the `runtime` folder beside it. The portable package includes Python and Qt. The built-in browser uses Microsoft Edge WebView2. [GitHub Releases](https://github.com/VirdsEyeBiew/Channelroom-TV-Launcher-for-PC/releases) · [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
+Channelroom runs on 64-bit Windows 10 (version 2004 or later) and Windows 11. The 1.1.6 installer is about 353 MiB. The bundled app files take about 931 MiB before browser data, artwork, and any WebView2 installation. Python and Qt are included.
+
+[Download the latest Windows installer](https://github.com/VirdsEyeBiew/Channelroom-TV-Launcher-for-PC/releases/latest/download/Channelroom-Setup-x64.exe)
 
 Download **Channelroom-Setup-x64.exe** from the Windows release, run it, and choose an installation folder. Setup offers separate checkboxes for a desktop shortcut and starting Channelroom when you sign in to Windows. Automatic startup is off on a fresh install. Change it later under **Settings → Behavior → Start Channelroom on Windows Startup**. It includes the launcher runtime and downloads Microsoft Edge WebView2 if your PC needs it. To uninstall, open **Settings → Apps** in Windows and select **Channelroom**. Uninstalling also deletes your Channelroom lists, playback history, settings, and browser profile for this Windows account. Export or back up anything you want to keep first.
 
@@ -82,9 +84,15 @@ Move the pointer to the top edge during fullscreen playback to reach the launche
 
 ## Settings and backups
 
-Press **Win + R**, enter `%APPDATA%\Channelroom`, and press **Enter** to open your profile. Close Channelroom before copying this folder to back up your settings and library. In builds with `channelroom.ini`, you can edit the Favorites heading size, Continue Watching limit, and automatic release checks there. Changes take effect the next time you open the app.
+Press **Win + R**, enter `%APPDATA%\Channelroom`, and press **Enter** to open your profile. Close Channelroom before copying this folder to back up your settings and library. Open **Settings → Configuration file** to edit `channelroom.ini`. It includes cursor snapping, D-pad acceleration, favorites sizing, and backdrop timing. Restart Channelroom to apply all changes.
 
-With update checks enabled, Channelroom checks GitHub once every 24 hours while the app is running. When a newer stable release is available, choose **Update** to download it or **Later** to keep watching. An in-place upgrade keeps your profile. You can also check manually from Settings.
+## Updates
+
+With automatic checks enabled, Channelroom checks GitHub at launch and every 24 hours while it stays open. Use **Settings → Check for updates** for a manual check. An in-place upgrade keeps your profile. Setup asks before closing Channelroom and its background processes, so finish watching before you confirm.
+
+If you already downloaded a newer installer, drop the EXE onto the home screen (requires Channelroom 1.1.5 or later). Channelroom verifies it against the official GitHub release checksum before offering to install it. On older versions, run the installer directly.
+
+**Find installers in Downloads** checks the top level of your Windows Downloads folder for Channelroom setup filenames. File matching and checksum verification happen on your PC. You can turn discovery off under **Settings → Behavior**.
 
 ## If something goes wrong
 
@@ -101,3 +109,5 @@ Open **Settings → Scan Programs** to look for installed apps, or use **Add App
 Choose a still image under **Set Background**. For moving scenery, open **Video Wallpaper** and choose a quality and rotation interval. The Projectivy Overflight catalog streams over the internet, so a local wallpaper is a good choice for an offline setup.
 
 The original TVLauncher code is distributed under the MIT license. The upstream copyright and license are included in the installation.
+
+The Azure Aura pointer is adapted from the cursor set by Cursors-4U.com and distributed under CC BY-NC 4.0. The installer includes the original attribution and license. [Cursor license](https://creativecommons.org/licenses/by-nc/4.0/)
