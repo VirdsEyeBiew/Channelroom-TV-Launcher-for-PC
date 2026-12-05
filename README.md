@@ -33,7 +33,7 @@ Choose **Other ways to watch** from the website toolbar, or right-click a title 
 
 Choose **Open website** and Channelroom tries to fill the new site's search box with the title you were watching. For example, if you switch providers while watching *Backrooms*, look for *Backrooms* in the destination’s search field. Pick the matching movie or episode there. If you already know its exact page, use **Paste a title link** to save it. Resume works when the replacement player reports a compatible duration.
 
-![Filtering the provider picker for Backrooms](docs/images/provider-search.gif)
+![Filtering the provider picker for Backrooms](docs/images/provider-search-1.1.6.gif)
 
 ## Controls
 
