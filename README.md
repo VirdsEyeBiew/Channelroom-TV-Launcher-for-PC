@@ -1,10 +1,8 @@
-# Channelroom-TV-Launcher-for-PC
-Channelroom is a TV-friendly Windows launcher that brings streaming websites and desktop apps into one searchable library, specifically for a PC hooked up to a TV. Browse with a mouse, keyboard, or controller, organize movies and shows into custom lists, and pick up where you left off with Continue Watching.
+# Channelroom
 
+Channelroom is a Windows launcher for a PC hooked up to a TV. Pin the sites and apps you use most, grab a controller, and open them from the couch. You can save a movie for Friday night or jump back to the episode you stopped halfway through.
 
-# Getting started
-
-Channelroom targets 64-bit Windows 10 (version 2004 or later) and Windows 11. Look under **Assets** on the release you want for the Windows download. For a portable build, extract the whole archive into one folder, then run `Channelroom.exe`. Keep the `runtime` folder beside it. The portable package includes Python and Qt. The built-in browser uses Microsoft Edge WebView2. [GitHub Releases](https://github.com/VirdsEyeBiew/Channelroom-TV-Launcher-for-PC/releases) · [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
+![Channelroom home screen with the library and favorites](docs/images/library.png)
 
 ## Features
 
@@ -14,14 +12,62 @@ Channelroom targets 64-bit Windows 10 (version 2004 or later) and Windows 11. Lo
 - **My Lists.** Save movies and shows across providers, organize them into named lists, and search for a title later.
 - **Couch controls.** Browse with a controller, keyboard, or mouse. Choose your own wallpaper and set when the screensaver starts.
 
+## Getting started
+
+Channelroom targets 64-bit Windows 10 (version 2004 or later) and Windows 11. Look under **Assets** on the release you want for the Windows download. For a portable build, extract the whole archive into one folder, then run `Channelroom.exe`. Keep the `runtime` folder beside it. The portable package includes Python and Qt. The built-in browser uses Microsoft Edge WebView2. [GitHub Releases](https://github.com/VirdsEyeBiew/Channelroom-TV-Launcher-for-PC/releases) · [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
+
+Download **Channelroom-Setup-x64.exe** from the Windows release, run it, and choose an installation folder. Setup offers separate checkboxes for a desktop shortcut and starting Channelroom when you sign in to Windows. Automatic startup is off on a fresh install. Change it later under **Settings → Behavior → Start Channelroom on Windows Startup**. It includes the launcher runtime and downloads Microsoft Edge WebView2 if your PC needs it. To uninstall, open **Settings → Apps** in Windows and select **Channelroom**. Uninstalling also deletes your Channelroom lists, playback history, settings, and browser profile for this Windows account. Export or back up anything you want to keep first.
+
 ## Finding something to watch
 
 - **Library** holds your streaming sites and desktop apps. Use **Add website** for a link of your own, or open **Settings → Add App** for an installed program. Start typing on the home screen to search the library, favorites, and Continue Watching.
 - **Favorites** keeps your go-to providers together. Click the small star in the corner of a tile to pin it. Click again to unpin it. The stars beside a provider’s name come from FMHY.
-- **My Lists** is for individual movies and shows. Open a title on a website, choose **Add to List**, and pick a list. Choose the same list again to remove the title. You can search your lists and export a copy for backup.
+- **My Lists** is for individual movies and shows. Open a title on a website, choose **Add to List**, and pick a list. Choose the same list again to remove the title. Search across lists, or search and sort titles inside one list. Lists autosave every 10 minutes. Use export and import to move a copy between PCs.
 - **Continue Watching** keeps up to 12 recent playback entries on this PC. Pick one to return to the saved spot, or right-click to remove it. Some players share more information than others, so artwork, timestamps, and resume behavior can vary by site.
 
-# **Video playback**  
+## If a provider goes offline
+
+Choose **Other ways to watch** from the website toolbar, or right-click a title in My Lists or Continue Watching. Search the picker for a provider you already use. It uses the launcher’s provider catalog and FMHY star ranking. Turn on **Favorites first** to bring your pinned sites to the top.
+
+Choose **Open website** and Channelroom tries to fill the new site's search box with the title you were watching. For example, if you switch providers while watching *Backrooms*, look for *Backrooms* in the destination’s search field. Pick the matching movie or episode there. If you already know its exact page, use **Paste a title link** to save it. Resume works when the replacement player reports a compatible duration.
+
+![Filtering the provider picker for Backrooms](docs/images/provider-search.gif)
+
+## Controls
+
+**Home screen**  
+Use the arrow keys or controller D-pad to move. Press **Space** or **A** on the controller to open the selected item.
+
+**Controller layout**
+
+| To do this | Default controller input |
+| --- | --- |
+| Move the highlight / move the pointer / scroll | D-pad / left stick / right stick |
+| Select / open a context menu | Tap A / hold A |
+| Open a dropdown and choose an option | A to open, D-pad to move, A to confirm or B to cancel |
+| Open Settings / switch to the website toolbar | Start / View |
+| Lower or raise the volume | LB / RB. Hold to keep adjusting |
+| Page up or down | LT / RT |
+| Seek during playback | LT or RT for 10 seconds back or forward. Hold to keep seeking |
+| Toggle fullscreen during playback | X |
+| Open the on-screen keyboard | Y |
+
+The table uses Xbox button names. The launcher shows shortcut icons for the active input device. If you switch from D-pad navigation to the pointer, the cursor starts at the highlighted control. Optional cursor snapping is under **Settings → Behavior**.
+
+![Controller layout editor with the gamepad diagram and button assignments](docs/images/controller-layout.png)
+
+Open **Settings → Controller layout** to change buttons or adjust cursor speed. Apply starts a 15-second trial. Choose **Keep layout** to save it, or wait to get your previous layout back. To recover at any time while using Channelroom, hold the physical **View + Menu** buttons (Back + Start) for three seconds. That restores the default controller bindings and cursor speed. Keyboard shortcuts have their own **Keyboard layout** page.
+
+**Typing from the couch**
+
+Select a search field with the gamepad to bring up the keyboard. Use the D-pad to highlight a key and A to type it. X deletes a character, Start presses Enter, and LB/RB move the caret. LT shifts, RT inserts a space, and L3 toggles Caps. Use **Clear** to empty the field, **Move** to reposition the keyboard, or **Size** to cycle through three sizes. B or Y closes it.
+
+![Moving the highlight between keys on the on-screen keyboard](docs/images/keyboard-navigation.gif)
+
+**Browsing a website**  
+Select the Home icon to return to the launcher. My Lists opens a dropdown over the current page. Choose **Go to My Lists** to manage everything, then **Back** to return to the page you were watching.
+
+**Video playback**  
 These shortcuts work in supported players.
 
 | Key | Action |
@@ -32,13 +78,13 @@ These shortcuts work in supported players.
 | M | Mute or unmute |
 | C | Toggle captions when available |
 
-Move the pointer to the top edge during fullscreen playback to reach the launcher toolbar. Settings opens along the side. From there you can change the wallpaper, adjust the screensaver, or turn off automatic cover downloads.
+Move the pointer to the top edge during fullscreen playback to reach the launcher toolbar. Settings opens along the side. Under Behavior, **Sound Effects** controls the launcher’s navigation and selection sounds. From there you can change the wallpaper, adjust the screensaver, or turn off automatic cover downloads.
 
 ## Settings and backups
 
 Press **Win + R**, enter `%APPDATA%\Channelroom`, and press **Enter** to open your profile. Close Channelroom before copying this folder to back up your settings and library. In builds with `channelroom.ini`, you can edit the Favorites heading size, Continue Watching limit, and automatic release checks there. Changes take effect the next time you open the app.
 
-With update checks enabled, Channelroom checks GitHub once every 24 hours while the app is running. When a newer stable release is available, you can open its release page and choose when to update.
+With update checks enabled, Channelroom checks GitHub once every 24 hours while the app is running. When a newer stable release is available, choose **Update** to download it or **Later** to keep watching. An in-place upgrade keeps your profile. You can also check manually from Settings.
 
 ## If something goes wrong
 
@@ -53,9 +99,5 @@ Open **Settings → Scan Programs** to look for installed apps, or use **Add App
 ## Wallpapers
 
 Choose a still image under **Set Background**. For moving scenery, open **Video Wallpaper** and choose a quality and rotation interval. The Projectivy Overflight catalog streams over the internet, so a local wallpaper is a good choice for an offline setup.
-
-## Installing on a new PC
-
-Download **Channelroom-Setup-x64.exe** from the Windows release, run it, and choose an installation folder. The installer shows the space needed and offers an optional desktop shortcut. It includes the launcher runtime and downloads Microsoft Edge WebView2 if your PC needs it. To uninstall, open **Settings → Apps** in Windows and select **Channelroom**. Your personal library is stored separately in your Windows profile.
 
 The original TVLauncher code is distributed under the MIT license. The upstream copyright and license are included in the installation.
