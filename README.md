@@ -2,7 +2,7 @@
 
 Channelroom is a Windows launcher for a PC hooked up to a TV. Pin the sites and apps you use most, grab a controller, and open them from the couch. You can save a movie for Friday night or jump back to the episode you stopped halfway through.
 
-![Channelroom home screen with the library and favorites](docs/images/library.png)
+![Channelroom home screen with the library and favorites](docs/images/image.png)
 
 ## Features
 
