@@ -620,6 +620,8 @@ class JoystickManager:
             modal = QApplication.activeModalWidget()
             if slot == 6 and modal and modal.property("channelroomConfig"):
                 action = "config_enter"
+            elif slot == 6 and modal and modal.property("channelroomAddWebsite"):
+                action = "website_enter"
             if pressed and slot == 2 and action == "context" and not panel_open:
                 browsing = room.browser and room.browser.isVisible()
                 if (room.playback_active() or browsing) and not (QApplication.activeModalWidget() or QApplication.activePopupWidget() or self.parent.settings_menu.is_open):
@@ -656,6 +658,12 @@ class JoystickManager:
             if key == "config_enter":
                 room.config_enter(QApplication.activeModalWidget())
                 continue
+            if key == "website_enter":
+                from PyQt6.QtWidgets import QDialogButtonBox
+                dialog = QApplication.activeModalWidget()
+                if dialog and dialog.property("channelroomAddWebsite"):
+                    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
+                continue
             panel = self.keyboard_panel
             if (panel and panel.isVisible() and key == "typing:select" and self.pointer_mode
                     and not panel.rect().contains(panel.mapFromGlobal(QCursor.pos()))):
@@ -663,8 +671,8 @@ class JoystickManager:
             elif panel and panel.isVisible():
                 if key == "typing:select" and self.pointer_mode:
                     hit = panel.childAt(panel.mapFromGlobal(QCursor.pos()))
-                    from PyQt6.QtWidgets import QPushButton
-                    if isinstance(hit, QPushButton):
+                    from PyQt6.QtWidgets import QAbstractButton
+                    if isinstance(hit, QAbstractButton):
                         hit.click()
                     continue
                 if isinstance(key,str) and key.startswith("typing:"):

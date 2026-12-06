@@ -433,7 +433,8 @@ class TVLauncher(QMainWindow):
         self.feed_cache = USER_DATA_DIR / "fmhy.json"
         try:
             rows = json.loads(self.feed_cache.read_text(encoding="utf-8"))
-            if not isinstance(rows, list) or not rows or "Stars" not in rows[0]:
+            if (not isinstance(rows, list) or not rows or not isinstance(rows[0], dict)
+                    or not {"Stars", "Sections"}.issubset(rows[0])):
                 raise ValueError("Empty catalog")
         except (OSError, ValueError):
             rows = json.loads((BASE_DIR / "assets/fmhy.json").read_text(encoding="utf-8"))
@@ -2151,6 +2152,8 @@ def main():
         QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, True)
         QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
     app = QApplication.instance() or QApplication(sys.argv)
+    from modules.control_theme import DIALOGS, MENU
+    app.setStyleSheet(DIALOGS + MENU)
     icon_path = os.path.join(ASSETS_DIR, "icons", "channelroom.ico")
     if Path(icon_path).exists():
         app.setWindowIcon(QIcon(icon_path))

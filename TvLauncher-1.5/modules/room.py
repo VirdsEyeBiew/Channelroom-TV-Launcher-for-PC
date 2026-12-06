@@ -502,7 +502,6 @@ class Room(QWidget):
         self.start_category = state.get("start_category", "All categories")
         self.initial_category = True
         self.move_source = None
-        self.forward_page = None
         self.notice_box = None
         self.custom=state.get("custom",{})
         self.opens=state.get("opens",{})
@@ -593,11 +592,9 @@ class Room(QWidget):
         self.lists_button(masthead)
         self.skip_exit_prompt = bool(state.get("skip_exit_prompt"))
         self.library_hidden = bool(state.get("library_hidden"))
-        self.shelf_extra = max(0, min(300, int(state.get("shelf_extra", 0))))
+        self.shelf_extra = max(-260, min(300, int(state.get("shelf_extra", 0))))
         self.shelf_drag_origin = None
 
-        self.forward_button = self.button(masthead, "Forward", self.go_forward)
-        self.forward_button.hide()
         masthead.addStretch()
         gear = self.button(masthead, "", self.open_settings)
         gear.setAccessibleName("Settings")
@@ -890,8 +887,6 @@ class Room(QWidget):
     def leave_lists(self):
         origin = getattr(self, "lists_origin", None)
         self.lists_origin = None
-        self.forward_page = ("lists", None)
-        self.forward_button.show()
         if origin is None or self.stack.indexOf(origin) < 0:
             origin = self.library_page
         self.stack.setCurrentWidget(origin)
@@ -1176,6 +1171,8 @@ class Room(QWidget):
         display_button = self.button(layout, "Screen and aspect ratio", display)
         self.button(layout, "Controller bindings", lambda: manager.toggle_controller_guide(self))
         self.button(layout, "Customize controller", controls)
+        if sys.platform == "win32":
+            self.button(layout, "Windows On-Screen Keyboard", self.open_windows_keyboard)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
@@ -1185,6 +1182,15 @@ class Room(QWidget):
             dialog.exec()
         finally:
             dialog.deleteLater()
+
+    def open_windows_keyboard(self):
+        import os
+        import subprocess
+        keyboard = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "osk.exe"
+        try:
+            subprocess.Popen([str(keyboard)])
+        except OSError:
+            self.notice("Open the Windows keyboard with Win + Ctrl + O.", corner=True, timeout=4200)
 
     def choose_rendering(self):
         marker = self.data/"software-browser"
@@ -1226,13 +1232,16 @@ class Room(QWidget):
             self.apps.setdefault(key,dict(path=key,name=name,category="My websites",icon=""))
         for key, category in self.category_overrides.items():
             if key in self.apps:
-                self.apps[key] = dict(self.apps[key], category=category)
+                self.apps[key] = dict(self.apps[key], category=category, sections=())
         self.stills={key:self.assets/"stills"/f"{i%9}.jpg" for i,key in enumerate(self.apps)}
         self.order=list(dict.fromkeys([k for k in self.order if k in self.apps]+list(self.apps)))
         old=self.cat.currentText();self.cat.blockSignals(True);self.cat.clear()
-        self.cat.addItems(["All categories"]+sorted({a.get("category","Other") for a in self.apps.values()}))
+        self.cat.addItems(["All categories"] + sorted(self.library_categories()))
         self.cat.setCurrentText(self.start_category if self.initial_category else old);self.initial_category=False;self.cat.blockSignals(False);self.rebuild()
         self.catalog_changed.emit()
+
+    def library_categories(self):
+        return set().union(*(streaming.categories(app) for app in self.apps.values()))
 
     def save(self):
         tmp=self.settings.with_suffix(".tmp")
@@ -1262,7 +1271,7 @@ class Room(QWidget):
                     continue
                 if mode == "FMHY starred" and not (key.startswith(streaming.PREFIX) and a.get("stars",0)):
                     continue
-                if self.cat.currentIndex()>0 and a.get("category")!=self.cat.currentText():
+                if self.cat.currentIndex()>0 and self.cat.currentText() not in streaming.categories(a):
                     continue
             if query not in a["name"].casefold():continue
             item=QListWidgetItem(STAR_PREFIX.get(a.get("stars",0),"")+a["name"])
@@ -1442,7 +1451,7 @@ class Room(QWidget):
     def resize_library_shelves(self, delta):
         if self.shelf_drag_origin is None:
             self.shelf_drag_origin = self.shelf_extra
-        self.shelf_extra = max(0, min(300, self.shelf_drag_origin + delta))
+        self.shelf_extra = max(-260, min(300, self.shelf_drag_origin + delta))
         self.fit_grid()
 
     def finish_library_drag(self):
@@ -1497,8 +1506,9 @@ class Room(QWidget):
             featured_width = min(round(self.size_slider.value() * self.tuning["continue_watching_width_percent"] / 100), history_limit)
             featured_width = min(featured_width, max(160, int((shelf_budget / 2 - 60) / .55)))
             extra = min(self.shelf_extra, max(0, shelf_budget - max(sw*.54*rows + 60, featured_width*.55 + 100)))
-            sw = min(sw + round(extra / (.54 * rows)), favorite_limit + round(self.shelf_extra * .35))
-            featured_width = min(featured_width + round(extra / .55), history_limit + round(self.shelf_extra * .35))
+            allowance = round(max(0, extra) * .35)
+            sw = max(132, min(sw + round(extra / (.54 * rows)), favorite_limit + allowance))
+            featured_width = max(132, min(featured_width + round(extra / .47), history_limit + allowance))
             self.shelf.setGridSize(QSize(sw,int(sw*.54)))
             self.shelf.setFixedHeight(int(sw*.54)*rows + 4 + self.shelf.horizontalScrollBar().sizeHint().height() + 2*self.shelf.frameWidth())
             self.history_card_size = QSize(featured_width, round(featured_width * .47) + 45)
@@ -1507,16 +1517,30 @@ class Room(QWidget):
             favorite_height = self.favorites_section.sizeHint().height() if not self.shelf.isHidden() else 0
             self.featured_column.setFixedHeight(max(resume_height, favorite_height))
             self.library_page.layout().activate()
-            if not self.library_hidden:
-                width = max(1, self.grid.viewport().width() - 14)
-                preferred = self.size_slider.value()
-                columns = max(1, round(width / preferred))
-                cell = min(max(1, width // columns), round(preferred * 1.08))
-                self.grid.setGridSize(QSize(cell, max(1, round(cell * .54))))
+            self.fit_library_tiles()
             self.library_page.update()
             for view in (self.grid, self.shelf):
                 view.viewport().update()
             self.queue_art()
+
+    def fit_library_tiles(self):
+        if self.library_hidden:
+            return
+        viewport = self.grid.viewport()
+        width = max(1, viewport.width() - 14)
+        preferred = self.size_slider.value()
+        if self.shelf_extra <= -100:
+            two_rows = max(1, (viewport.height() - 8) // 2)
+            row_limit = max(104, int(two_rows / .54))
+            preferred = min(preferred, row_limit)
+            columns = max(1, math.ceil(width / row_limit))
+        else:
+            columns = 1
+        columns = max(columns, round(width / preferred))
+        cell = min(max(1, width // columns), round(preferred * 1.08))
+        grid_size = QSize(cell, max(1, round(cell * .54)))
+        if self.grid.gridSize() != grid_size:
+            self.grid.setGridSize(grid_size)
 
     def selection(self,*args):
         if getattr(self,"notice_box",None): self.dismiss_notice()
@@ -1622,16 +1646,60 @@ class Room(QWidget):
         self.rebuild();self.save()
 
     def add_website(self):
-        raw,ok=QInputDialog.getText(self,"Add website","Website address")
-        if not ok or not raw.strip():return
-        url=QUrl.fromUserInput(raw.strip())
-        if url.scheme() not in ("https","http") or not url.host() or url.userInfo():
-            QMessageBox.information(self,"Add website","Enter an HTTP or HTTPS website address.");return
-        address=url.toString()
-        name,ok=QInputDialog.getText(self,"Add website","Tile name",text=url.host())
-        if not ok or not name.strip():return
+        from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QFormLayout
+        from .controller_layout import button_labels
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Add website")
+        dialog.setProperty("channelroomAddWebsite", True)
+        form = QFormLayout(dialog)
+        address_field = QLineEdit()
+        address_field.setMinimumWidth(360)
+        address_field.setPlaceholderText("https://example.com")
+        name_field = QLineEdit()
+        name_field.setPlaceholderText("Optional")
+        for field in (address_field, name_field):
+            field.setProperty("controllerSearch", True)
+            field.installEventFilter(self)
+        form.addRow("Website address", address_field)
+        form.addRow("Tile name", name_field)
+        status = QLabel()
+        status.setWordWrap(True)
+        form.addRow(status)
+        manager = self.launcher.joystick_manager
+        if manager.joystick:
+            status.setText(f"Press {button_labels(manager.joystick)[6]} to add the website.")
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Add website")
+        form.addRow(buttons)
+        address = name = ""
+
+        def submit():
+            nonlocal address, name
+            url = QUrl.fromUserInput(address_field.text().strip())
+            if url.scheme() not in ("https", "http") or not url.host() or url.userInfo():
+                status.setText("Enter an HTTP or HTTPS website address.")
+                address_field.setFocus()
+                return
+            address = url.toString()
+            name = name_field.text().strip() or url.host()
+            dialog.accept()
+
+        buttons.accepted.connect(submit)
+        buttons.rejected.connect(dialog.reject)
+        address_field.setFocus()
+        try:
+            if not dialog.exec():
+                return
+        finally:
+            panel = manager.keyboard_panel
+            if panel and panel.target in (address_field, name_field):
+                panel.close()
+            dialog.deleteLater()
         self.custom[address]=name.strip()
         self.removed.discard(streaming.PREFIX+address)
+        if self.library_hidden:
+            self.toggle_library()
         self.visibility.setCurrentIndex(0)
         self.search.clear();self.cat.setCurrentIndex(0);self.update_catalog();self.save()
         item=self.items[streaming.PREFIX+address]
@@ -1668,7 +1736,7 @@ class Room(QWidget):
 
     def assign_category(self, key):
         names = sorted(set(self.launcher.category_manager.get_category_names()) |
-                       {a.get("category","Other") for a in self.apps.values()})
+                       self.library_categories())
         category, ok = QInputDialog.getItem(self, "Assign category", self.apps[key]["name"],
                                              names, names.index(self.apps[key].get("category","Other")), False)
         if ok:
@@ -1852,6 +1920,8 @@ class Room(QWidget):
             return True
         if not hasattr(self, "grid"):
             return super().eventFilter(obj,event)
+        if event.type() == event.Type.Resize and obj is self.grid.viewport():
+            QTimer.singleShot(0, self.fit_library_tiles)
         if obj in self.cards:
             if event.type() in (event.Type.Enter, event.Type.FocusIn):
                 self.backdrop_leave.stop()
@@ -2014,23 +2084,13 @@ class Room(QWidget):
             if self.browser and self.browser.isVisible() and self.move_web_history(-1):
                 return
             if getattr(self,"website_origin_lists",False):
-                self.forward_page = ("website", self.last_page)
                 self.stack.setCurrentWidget(self.watchlists)
                 self.watchlists.query.setFocus()
             else:
                 self.home()
 
     def go_forward(self):
-        if self.forward_page:
-            kind, url = self.forward_page
-            self.forward_page = None
-            self.forward_button.hide()
-            if kind == "lists":
-                self.lists_origin = self.stack.currentWidget()
-                self.stack.setCurrentWidget(self.watchlists)
-            elif url:
-                self.navigate(url)
-        elif self.browser and self.browser.isVisible():
+        if self.browser and self.browser.isVisible():
             self.move_web_history(1)
 
     def update_web_history_controls(self):
@@ -2127,13 +2187,10 @@ class Room(QWidget):
         QTimer.singleShot(timeout, lambda: self.dismiss_notice() if self.notice_box is box else None)
 
     def home(self):
-        if self.stack.currentWidget() is getattr(self,"browser_panel",None) and self.last_page:
-            self.forward_page = ("website", self.last_page)
         if self.player_state is not None:self.player_fullscreen(False)
         if self.direct:self.direct.stop()
         self.close_browser()
         self.stack.setCurrentIndex(0);self.show();self.raise_()
-        self.forward_button.setVisible(bool(self.forward_page))
         if self.launcher.settings_menu.is_open:self.launcher.settings_menu.close_menu()
         self.active.setFocus();self.queue_art()
         self.fit_grid()
@@ -2595,6 +2652,10 @@ class Room(QWidget):
                 from time import monotonic
                 from uuid import uuid4
                 dialog.accept()
+                waves_url = provider_backup.waves_search_url(target, title, address)
+                if waves_url:
+                    self.launch_provider(waves_url, title, {}, excluded)
+                    return
                 pending = (QUrl(target).host().lower().removeprefix("www."),
                            provider_backup.search_title(title)[:300], uuid4().hex, monotonic()+24)
                 self.launch_provider(target, title, {}, excluded, pending)
@@ -2806,6 +2867,7 @@ class Room(QWidget):
             self.current_media_page = None
         if hasattr(self,"address") and self.browser is not None:
             self.address.setText(url.toString())
+            self.update_waves_search_action(url)
         if url.scheme() not in ("http", "https") or not url.host() or url.userInfo():
             return
         address = bytes(url.toEncoded()).decode("ascii")
@@ -2832,7 +2894,6 @@ class Room(QWidget):
         if not history:
             self.web_restoring = False
         self.lists_paused_page = None
-        self.forward_page = None
         self.provider_chain_title = provider_search_title((recovery or {}).get("title"))
         self.provider_chain_key = (recovery or {}).get("key", "")
         self.pending_provider_search = provider_search
@@ -2851,6 +2912,21 @@ class Room(QWidget):
         self.pending=target
         if self.ready:self.browser.setUrl(target)
         self.browser.setFocus()
+
+    def update_waves_search_action(self, url):
+        from urllib.parse import unquote_plus
+
+        query = QUrlQuery(url)
+        text = unquote_plus(query.queryItemValue("query", QUrl.ComponentFormattingOption.FullyEncoded)).strip()
+        path = url.path().rstrip("/")
+        is_waves = url.host().lower().removeprefix("www.") == "1waves.gd"
+        is_movie_search = path == "/search"
+        has_filters = any(key != "query" for key, _ in query.queryItems())
+        show = bool(is_waves and text and (is_movie_search or (path == "/tv/search" and has_filters)))
+        self.waves_button.setVisible(show)
+        if show:
+            self.waves_button.setText("Search TV" if is_movie_search else "Reset search filters")
+            self.waves_search_target = provider_backup.waves_search_url("https://1waves.gd/tv/search", text)
 
     def build_browser(self):
         from PyQt6.QtWebEngineCore import QWebEnginePage,QWebEngineProfile,QWebEngineSettings
@@ -2888,6 +2964,8 @@ class Room(QWidget):
         self.address=QLineEdit();self.address.setMinimumWidth(112);self.address.setAccessibleName("Website address");row.addWidget(self.address,1)
         self.address.setProperty("controllerSearch", True)
         self.address.installEventFilter(self)
+        self.waves_button = self.button(row, "Search TV", lambda: self.navigate(self.waves_search_target))
+        self.waves_button.hide()
         self.lists_button(row)
         self.button(row,"Other ways to watch",self.choose_from_page)
         list_button = self.button(row,"Add to List ▾",lambda:self.watchlists.menu(list_button))

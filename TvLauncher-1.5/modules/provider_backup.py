@@ -1,17 +1,46 @@
 """Resolve saved title links without contacting an unavailable provider."""
 import json
 import re
+from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit, parse_qsl
 
 
+EPISODE_SUFFIX = re.compile(
+    r"(?ix)(?:[\s._•·|:–—-]+|\s*\(\s*|(?=(?-i:S)\d{1,2}(?:\D|$)))"
+    r"(?:(?:season[\s.]*|s)\d{1,2}(?:[\s._•·:–—-]*(?:episode|ep|e)[\s.]*\d+)?"
+    r"|(?:episode|ep)[\s.]*\d+)\s*\)?[\s.•·|–—-]*$"
+)
+RELEASE_YEAR = re.compile(r"(?:\s*[\[(]((?:18|19|20)\d{2})[\])]|[\s•·|–—]+((?:18|19|20)\d{2}))$")
+
+
+def without_release_year(title):
+    year = RELEASE_YEAR.search(title)
+    if year and year.start() and (year[1] or int(year[2]) <= date.today().year + 1):
+        return title[:year.start()].rstrip(" ._•·|–—-")
+    return title
+
+
 def search_title(title):
-    """Providers index a series by title independently of its episode label."""
-    boundary = r"(?:[\s._•·|:–—-]+|\s*\(\s*|(?=(?-i:S)\d{1,2}(?:\D|$)))"
-    episode = r"(?:episode|ep|e)[\s.]*\d+"
-    season = rf"(?:season[\s.]*|s)\d{{1,2}}(?:[\s._•·:–—-]*{episode})?"
-    suffix = rf"(?ix){boundary}(?:{season}|(?:episode|ep)[\s.]*\d+)\s*\)?[\s.•·|–—-]*$"
-    return re.sub(suffix, "", title).strip(" ._•·|–—-") or title
+    """Strip catalog metadata from the title before querying another provider."""
+    original = title
+    for _ in range(2):
+        title = without_release_year(EPISODE_SUFFIX.sub("", title).strip(" ._•·|–—-"))
+    return title or original
+
+
+def waves_search_url(address, title, source=""):
+    parts = urlsplit(address)
+    if (parts.hostname or "").removeprefix("www.") != "1waves.gd":
+        return ""
+    if parts.path.rstrip("/") not in ("", "/search", "/tv/search") or not title.strip():
+        return ""
+    origin = urlsplit(source)
+    series = (parts.path.startswith("/tv/") or EPISODE_SUFFIX.search(without_release_year(title.strip()))
+              or re.search(r"/(?:tv|shows?|tv-shows?|series|dramas?|anime|episodes?)(?:/|$)", origin.path, re.I)
+              or "episode" in parse_qs(origin.query))
+    path = "/tv/search" if series else "/search"
+    return urlunsplit(("https", "1waves.gd", path, urlencode({"query":search_title(title).strip()}), ""))
 
 
 def filter_route(address):

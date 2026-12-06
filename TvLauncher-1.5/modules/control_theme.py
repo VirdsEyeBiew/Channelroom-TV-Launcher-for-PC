@@ -30,3 +30,29 @@ QSlider::handle:horizontal {width:30px;margin:-11px 0;border-radius:15px;backgro
 QSlider::handle:horizontal:hover,QSlider::handle:horizontal:pressed {background:#a9cfff;}
 """
 CONTROLS += SLIDERS
+
+DIALOGS = """
+QDialog {background:#1c1f25;color:#f0f3f9;}
+QDialog QLabel,QDialog QCheckBox,QDialog QRadioButton,QDialog QGroupBox {
+    color:#f0f3f9;font:500 16px 'DM Sans';
+}
+QDialog QPushButton,QDialog QToolButton {
+    background:#2a2d33;color:#f0f3f9;border:2px solid #65686e;border-radius:8px;
+    padding:6px 14px;min-height:22px;font:600 16px 'DM Sans';
+}
+QDialog QPushButton:hover:enabled,QDialog QToolButton:hover:enabled {background:#3f4248;}
+QDialog QPushButton:focus,QDialog QToolButton:focus,QDialog QPushButton:default {border-color:#d1e3ff;}
+QDialog QPushButton:pressed,QDialog QToolButton:pressed {background:#465677;}
+QDialog QPushButton:disabled,QDialog QToolButton:disabled {color:#a2a5ab;background:#2b2e34;}
+QDialog QLineEdit,QDialog QComboBox,QDialog QSpinBox,QDialog QPlainTextEdit,QDialog QTextEdit {
+    background:#16191f;color:#f2f5fb;border:1px solid #82858b;border-radius:6px;
+    padding:4px 8px;font:500 16px 'DM Sans';
+}
+QDialog QAbstractItemView,QComboBox QAbstractItemView {
+    background:#24272d;color:#f2f5fb;selection-background-color:#405d7b;selection-color:white;
+}
+QDialog QProgressBar {
+    background:#2a2d33;color:white;border:1px solid #65686e;border-radius:5px;text-align:center;
+}
+QDialog QProgressBar::chunk {background:#405d7b;border-radius:4px;}
+"""

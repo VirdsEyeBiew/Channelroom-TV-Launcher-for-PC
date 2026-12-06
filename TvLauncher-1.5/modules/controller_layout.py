@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from PyQt6.QtCore import Qt, QRectF, QPointF, QTimer, QElapsedTimer
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QFont
-from PyQt6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
 
 # SDL's standard game controller button order. Triggers use separate axis slots.
@@ -77,6 +77,10 @@ class PadDiagram(QWidget):
         scale = min(self.width()/286, self.height()/165)
         painter.translate((self.width()-286*scale)/2, (self.height()-165*scale)/2)
         painter.scale(scale, scale)
+        self.draw_pad(painter, self.labels, self.slot)
+
+    @classmethod
+    def draw_pad(cls, painter, labels, selected_slot=None):
         shell = QPainterPath(QPointF(63,29))
         shell.cubicTo(86,20,102,31,123,31)
         shell.lineTo(165,31)
@@ -93,8 +97,8 @@ class PadDiagram(QWidget):
         painter.drawPath(shell)
         painter.setFont(QFont("Segoe UI",7,QFont.Weight.Bold))
         for slot in (15,16,9,10,7,8,4,6,0,1,2,3):
-            x,y = self.points[slot]
-            selected = slot == self.slot
+            x,y = cls.points[slot]
+            selected = slot == selected_slot
             painter.setPen(QPen(QColor("#8fdefe" if selected else "#99abbc"),2 if selected else 1))
             painter.setBrush(QColor("#317aa2" if selected else "#132231"))
             if slot in (15,16):
@@ -117,10 +121,104 @@ class PadDiagram(QWidget):
             if slot in (7,8):
                 painter.drawEllipse(rect.adjusted(4,4,-4,-4))
             if slot in (0,1,2,3,4,6):
-                painter.drawText(rect,Qt.AlignmentFlag.AlignCenter,self.labels[slot] if slot < 4 else ("−" if slot == 4 else "≡"))
+                painter.drawText(rect,Qt.AlignmentFlag.AlignCenter,labels[slot] if slot < 4 else ("−" if slot == 4 else "≡"))
         painter.setPen(QPen(QColor("#9baebf"),6))
         painter.drawLine(96,96,112,96)
         painter.drawLine(104,88,104,104)
+
+
+class ControllerGuideMap(QWidget):
+    """Place binding labels around the pad and connect them to physical controls."""
+    CALLOUTS = (
+        ((15,),  (70, 15, 236, 55), "top", 15),
+        ((9,),   (332, 15, 210, 55), "top", 9),
+        ((10,),  (578, 15, 210, 55), "top", 10),
+        ((16,),  (814, 15, 236, 55), "top", 16),
+        ((4,),   (18, 118, 234, 63), "left", 4),
+        (("left-stick", 7), (18, 211, 234, 91), "left", 7),
+        (("dpad",), (18, 332, 234, 63), "left", "dpad"),
+        ((3,),   (870, 94, 232, 62), "right", 3),
+        ((2,),   (870, 166, 232, 62), "right", 2),
+        ((1,),   (870, 238, 232, 62), "right", 1),
+        ((0,17), (870, 310, 232, 94), "right", 0),
+        ((6,"guide"), (304, 426, 264, 90), "bottom", 6),
+        (("right-stick",8), (598, 426, 318, 90), "bottom", 8),
+    )
+    PAD = QRectF(312, 116, 496, 289)
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("controllerGuideMap")
+        self.setMinimumSize(868, 445)
+        self.setAccessibleName("Controller and button callouts")
+        self.buttons = {}
+        self.cards = []
+        self.labels = button_labels(None)
+        for slots, geometry, side, anchor in self.CALLOUTS:
+            card = QFrame(self)
+            card.setObjectName("guideCallout")
+            layout = QGridLayout(card)
+            layout.setContentsMargins(9,5,9,5)
+            layout.setHorizontalSpacing(7)
+            layout.setVerticalSpacing(3)
+            layout.setColumnStretch(1, 1)
+            for row, slot in enumerate(slots):
+                button, action = QLabel(), QLabel()
+                button.setObjectName("buttonLabel")
+                button.setWordWrap(True)
+                action.setWordWrap(True)
+                layout.addWidget(button, row, 0)
+                layout.addWidget(action, row, 1)
+                self.buttons[slot] = button, action
+            self.cards.append((card, QRectF(*geometry), side, anchor))
+
+    def map_rect(self, rect):
+        sx, sy = self.width()/1120, self.height()/530
+        return QRectF(rect.x()*sx, rect.y()*sy, rect.width()*sx, rect.height()*sy)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        for card, bounds, _, _ in self.cards:
+            card.setGeometry(self.map_rect(bounds).toAlignedRect())
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#182434"))
+        region = self.map_rect(self.PAD)
+        scale = min(region.width()/286, region.height()/165)
+        origin = region.center() - QPointF(286*scale/2, 165*scale/2)
+        painter.save()
+        painter.translate(origin)
+        painter.scale(scale, scale)
+        PadDiagram.draw_pad(painter, self.labels)
+        painter.restore()
+        for card, _, side, slot in self.cards:
+            x, y = (104,96) if slot == "dpad" else PadDiagram.points[slot]
+            if slot in (15,16):
+                y -= 8
+            target = origin + QPointF(x*scale, y*scale)
+            bounds = QRectF(card.geometry())
+            if side in ("left", "right"):
+                source = QPointF(bounds.right() if side == "left" else bounds.left(), bounds.center().y())
+                toward = 1 if side == "left" else -1
+                approach = QPointF(target.x()-toward*15, target.y() - (11 if slot == 2 else 0))
+                bend = QPointF(source.x()+toward*20, source.y())
+            else:
+                source = QPointF(bounds.center().x(), bounds.bottom() if side == "top" else bounds.top())
+                toward = 1 if side == "top" else -1
+                approach = QPointF(target.x() - (18 if slot == 6 else 0), target.y()-toward*19)
+                bend = QPointF(source.x(), source.y()+toward*14)
+            wire = QPainterPath(source)
+            wire.lineTo(bend)
+            wire.lineTo(approach)
+            wire.lineTo(target)
+            painter.setPen(QPen(QColor("#91bddb"), 1.6))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(wire)
+            painter.setPen(QPen(QColor("#122031"), 1))
+            painter.setBrush(QColor("#b5e7ff"))
+            painter.drawEllipse(target, 3.9, 3.9)
 
 
 class ControllerGuide(QDialog):
@@ -130,16 +228,16 @@ class ControllerGuide(QDialog):
         self.setWindowTitle("Controller guide")
         self.setStyleSheet("""
             QDialog, QScrollArea, QWidget#controls {background:#121923;color:#edf0f8}
-            QFrame#controller {background:#202a36;border-radius:12px}
+            QFrame#guideCallout {background:#25364a;border:1px solid #4d6782;border-radius:9px}
             QScrollArea {border:none}
-            QLabel {color:#edf0f8;background:transparent;font:16px 'Segoe UI'}
+            QLabel {color:#edf0f8;background:transparent;font:15px 'Segoe UI'}
             QLabel#buttonLabel {color:#adc4df;font-weight:600}
             QPushButton {background:#242b38;color:#edf0f8;border:1px solid #627490;
                 border-radius:8px;padding:8px 18px;font:600 16px 'Segoe UI'}
             QPushButton:focus {border:2px solid #c8cdff}
         """)
         bounds = parent.screen().availableGeometry()
-        self.resize(min(880, bounds.width()-32), min(625, bounds.height()-48))
+        self.resize(min(1160, bounds.width()-32), min(660, bounds.height()-48))
         page = QVBoxLayout(self)
         page.setContentsMargins(20, 16, 20, 16)
         heading = QLabel("Controller guide")
@@ -149,34 +247,9 @@ class ControllerGuide(QDialog):
         page.addWidget(self.device)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        content = QWidget()
-        content.setObjectName("controls")
-        body = QHBoxLayout(content)
-        card = QFrame()
-        card.setObjectName("controller")
-        card_layout = QVBoxLayout(card)
-        self.diagram = PadDiagram()
-        self.diagram.slot = None
-        card_layout.addWidget(self.diagram)
-        card_layout.addStretch()
-        sticks = QLabel("Left stick   Move pointer\nRight stick   Scroll\nD-pad   Move selection")
-        sticks.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        card_layout.addWidget(sticks)
-        card_layout.addStretch()
-        body.addWidget(card, 4)
-        mappings = QGridLayout()
-        mappings.setColumnStretch(1, 1)
-        mappings.setVerticalSpacing(8)
-        body.addLayout(mappings, 6)
-        self.labels = {}
-        for row, slot in enumerate((*CONTROLS, "guide")):
-            button, action = QLabel(), QLabel()
-            button.setObjectName("buttonLabel")
-            action.setWordWrap(True)
-            mappings.addWidget(button, row, 0)
-            mappings.addWidget(action, row, 1)
-            self.labels[slot] = button, action
-        scroll.setWidget(content)
+        self.diagram = ControllerGuideMap()
+        self.labels = self.diagram.buttons
+        scroll.setWidget(self.diagram)
         page.addWidget(scroll, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
@@ -201,6 +274,13 @@ class ControllerGuide(QDialog):
         self.diagram.labels = labels
         self.diagram.update()
         for slot, (button, action) in self.labels.items():
+            if slot in ("left-stick", "right-stick", "dpad"):
+                label, meaning = {"left-stick":("Left stick", "Move pointer"),
+                                  "right-stick":("Right stick", "Scroll"),
+                                  "dpad":("D-pad", "Move selection")}[slot]
+                button.setText(label)
+                action.setText(meaning)
+                continue
             if slot == "guide":
                 button.setText("Hold " + labels[6])
                 action.setText("Toggle controller guide")
@@ -458,13 +538,14 @@ class ControllerKeyboard(QWidget):
         subtitles settings background controller keyboard computer website download language
     """.split()
     ROWS = (
-        (*SUGGESTION_KEYS, "Move", "Size", "Close"),
+        (*SUGGESTION_KEYS, "Numpad", "Move", "Size", "Close"),
         (chr(96), *"1234567890-=", "Backspace"),
         ("Tab", *"qwertyuiop[]", chr(92)),
         ("Caps", *"asdfghjkl;'", "Enter"),
         ("Shift", *"zxcvbnm,./", "Shift"),
         ("Ctrl","Alt","Space","←","→","Clear",".com","@gmail.com"),
     )
+    NUMPAD = ((), ("7","8","9"), ("4","5","6"), ("1","2","3"), ("0",".","Enter"), ("+","-","/"))
     SHIFTED = dict(zip(chr(96)+"1234567890-=[]"+chr(92)+";',./",
                        '~!@#$%^&*()_+{}|:"<>?'))
     SPECIAL = {"Esc":"Escape","Backspace":"Backspace","Tab":"Tab","Enter":"Return",
@@ -496,6 +577,8 @@ class ControllerKeyboard(QWidget):
             QPushButton {color:#f3f7fc;background:#0d141b;border:none;
                          border-radius:0px;padding:1px;font:15px 'Segoe UI'}
             QPushButton:checked {background:#ffffff;color:#111820;border:none}
+            QCheckBox {color:#dbe8f4;font:12px 'Segoe UI';spacing:4px;padding:2px;border:1px solid transparent}
+            QCheckBox[padFocused="true"] {border-color:#d1e3ff;border-radius:4px}
         """
         layout = QVBoxLayout(self)
         layout.setContentsMargins(9,7,9,9)
@@ -503,20 +586,28 @@ class ControllerKeyboard(QWidget):
         self.heading = ShortcutStrip(self)
         self.heading.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.heading.hide()
-        self.rows = []
-        for keys in self.ROWS:
+        self.main_rows, self.pad_rows, self.pad_sections = [], [], []
+        for r, keys in enumerate(self.ROWS):
             line = QHBoxLayout()
             line.setSpacing(3)
             layout.addLayout(line)
             buttons = []
             for label in keys:
+                if label == "Numpad":
+                    button = self.numpad_toggle = QCheckBox("Numpad")
+                    button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                    button.setToolTip("Show or hide the numeric keypad")
+                    button.setChecked(getattr(room, "keyboard_numpad", False))
+                    line.addWidget(button)
+                    buttons.append(button)
+                    continue
                 button = KeyboardKey(label)
                 if len(label)>1 or label in ("←","→"):
                     button.setStyleSheet("QPushButton {background:#06090d;} QPushButton:checked {background:white;color:#101820;}")
                 button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 button.setCheckable(True)
                 button.setMinimumWidth(0)
-                r, c = len(self.rows), len(buttons)
+                c = len(buttons)
                 button.setMouseTracking(True)
                 button.hover_key = lambda r=r,c=c:self.highlight(r,c)
                 if label == "Backspace":
@@ -539,7 +630,28 @@ class ControllerKeyboard(QWidget):
                     "Space":5,"@gmail.com":4,".com":2,"Backspace":3,"Enter":3,"Shift":2,"Caps":2}.get(label,1)
                 line.addWidget(button,width)
                 buttons.append(button)
-            self.rows.append(buttons)
+            self.main_rows.append(buttons)
+            pad = QWidget(self)
+            row_pad = QHBoxLayout(pad)
+            row_pad.setContentsMargins(5,0,0,0)
+            row_pad.setSpacing(3)
+            digits = []
+            for label in self.NUMPAD[r]:
+                button = KeyboardKey("↵" if label == "Enter" else label)
+                button.setAccessibleName(f"Numpad {label}")
+                button.setCheckable(True)
+                button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                button.setMouseTracking(True)
+                c = len(buttons) + len(digits)
+                button.hover_key = lambda r=r,c=c: self.highlight(r, c)
+                button.clicked.connect(lambda checked=False,r=r,c=c: self.press(r, c))
+                row_pad.addWidget(button, 1)
+                digits.append(button)
+            line.addWidget(pad)
+            self.pad_rows.append(digits)
+            self.pad_sections.append(pad)
+        self.update_numpad_rows(self.numpad_toggle.isChecked())
+        self.numpad_toggle.toggled.connect(self.toggle_numpad)
         bounds = room.screen().availableGeometry()
         self.apply_size(room.keyboard_size)
         pos = getattr(room, "keyboard_position", None)
@@ -565,13 +677,28 @@ class ControllerKeyboard(QWidget):
         for r,buttons in enumerate(self.rows):
             layout.itemAt(r).layout().setSpacing(px(2))
             for button in buttons:
-                button.setFixedHeight(px(42))
+                button.setFixedHeight(px(26 if button is self.numpad_toggle else 42))
+        for pad in self.pad_sections:
+            pad.setFixedWidth(px(148))
         self.size_button.setText(f"Size {level}")
         for button in self.rows[0][-3:]:
             button.setFixedWidth(px(72))
         bounds = self.room.screen().availableGeometry()
-        self.setFixedSize(min(bounds.width(),px(830)),px(266))
+        self.setFixedSize(min(bounds.width(),px(830 + (148 if self.numpad_toggle.isChecked() else 0))),px(266))
         layout.activate()
+
+    def update_numpad_rows(self, visible):
+        self.rows = [main + extra if visible else main for main, extra in zip(self.main_rows, self.pad_rows)]
+        for section in self.pad_sections:
+            section.setVisible(visible)
+        self.column = min(self.column, len(self.rows[self.row])-1)
+
+    def toggle_numpad(self, visible):
+        self.room.keyboard_numpad = visible
+        self.update_numpad_rows(visible)
+        self.apply_size(self.room.keyboard_size)
+        self.place(self.pos())
+        self.refresh()
 
     def place(self, point):
         from PyQt6.QtCore import QPoint
@@ -596,9 +723,16 @@ class ControllerKeyboard(QWidget):
         manager = self.room.launcher.joystick_manager
         labels = button_labels(manager.joystick)
         pad = manager.input_device == "pad" and manager.joystick
-        for r, buttons in enumerate(self.rows):
+        for r, buttons in enumerate(self.main_rows):
             for c, button in enumerate(buttons):
                 key = self.ROWS[r][c]
+                if key == "Numpad":
+                    focused = (r,c) == (self.row,self.column)
+                    if button.property("padFocused") != focused:
+                        button.setProperty("padFocused", focused)
+                        button.style().unpolish(button)
+                        button.style().polish(button)
+                    continue
                 if key != "Size" and key not in self.SUGGESTION_KEYS:
                     caption = self.character(key) if len(key)==1 else key
                     alternate = self.SHIFTED.get(key,"")
@@ -612,6 +746,9 @@ class ControllerKeyboard(QWidget):
                         button.setToolTip(caption + " · " + " / ".join(hints))
                     button.setText(caption.replace("&","&&"))
                 button.setChecked((r,c)==(self.row,self.column) or key in self.modifiers or key=="Caps" and self.caps)
+        for r, buttons in enumerate(self.pad_rows):
+            for c, button in enumerate(buttons, start=len(self.main_rows[r])):
+                button.setChecked((r,c) == (self.row,self.column))
         self.refresh_suggestions()
         self.heading.setGeometry(self.rows[-1][2].geometry())
         self.heading.setStyleSheet("background:#06090d;color:white")
@@ -692,9 +829,11 @@ class ControllerKeyboard(QWidget):
                 row = max(0,min(len(self.rows)-1,self.row+dy))
                 column = max(0,min(len(self.rows[row])-1,self.column+dx))
                 if row != self.row:
-                    x = self.rows[self.row][self.column].geometry().center().x()
+                    selected = self.rows[self.row][self.column]
+                    x = selected.mapTo(self, selected.rect().center()).x()
                     def distance(i):
-                        rect = self.rows[row][i].geometry()
+                        button = self.rows[row][i]
+                        rect = button.rect().translated(button.mapTo(self, QPoint()))
                         return max(rect.left()-x, x-rect.right(), 0), abs(rect.center().x()-x)
                     enabled = [i for i, button in enumerate(self.rows[row]) if button.isEnabled()]
                     if enabled:
@@ -713,7 +852,8 @@ class ControllerKeyboard(QWidget):
     def press(self, row, column):
         self.room.launcher.sound_manager.play("keyboard")
         self.row,self.column = row,column
-        label = self.ROWS[row][column]
+        extra = column >= len(self.ROWS[row])
+        label = self.NUMPAD[row][column-len(self.ROWS[row])] if extra else self.ROWS[row][column]
         if self.moving and label in ("←","→","↑","↓"):
             from PyQt6.QtCore import QPoint
             dx,dy = {"←":(-1,0),"→":(1,0),"↑":(0,-1),"↓":(0,1)}[label]
@@ -732,6 +872,9 @@ class ControllerKeyboard(QWidget):
             return
         elif label=="Clear":
             self.clear_field()
+        elif label=="Numpad":
+            self.numpad_toggle.toggle()
+            return
         elif label in self.SUGGESTION_KEYS:
             self.refresh_suggestions()
             index = self.SUGGESTION_KEYS.index(label)
@@ -747,7 +890,10 @@ class ControllerKeyboard(QWidget):
                 self.system_key(0x5B, ())
             self.modifiers.symmetric_difference_update({label})
         else:
-            self.send_key(label)
+            if extra and label != "Enter":
+                self.insert_literal(label)
+            else:
+                self.send_key(label)
             self.modifiers.clear()
         self.refresh()
 
