@@ -1,0 +1,575 @@
+import io
+import json
+from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
+from PIL import Image
+from .smooth_scroll import SmoothScroll
+from PyQt6.QtCore import QTimer, Qt, QSize, QRunnable, QUrl, QUrlQuery
+from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
+from PyQt6.QtWidgets import (QFileDialog, QLineEdit, QComboBox, QScrollArea, QMessageBox, QHBoxLayout, QInputDialog, QLabel, QListWidget,
+                             QListWidgetItem, QListView, QMenu, QVBoxLayout, QWidget)
+
+from .control_theme import MENU, PRIMARY
+from .site_art import Metadata, Signals, cache_path, fetch
+
+
+# Read the rendered title page, including metadata inserted by single-page sites.
+PAGE_INFO = """(() => {
+ const meta = key => document.querySelector('meta[property="'+key+'"],meta[name="'+key+'"]')?.content;
+ const image = document.querySelector('video[poster]')?.poster || meta('og:image') ||
+               meta('twitter:image') || document.querySelector('main img[src*="/t/p/"], img[class*="poster" i], img[alt*="poster" i]')?.currentSrc;
+ return {url:location.href, catalog:window.__channelroomCatalogLink?.(), title:window.__channelroomMovieTitle?.() || document.querySelector('main h1,h1')?.innerText ||
+         meta('og:title') || document.title, image:image ? new URL(image,document.baseURI).href : ''};
+})()"""
+
+
+class PosterMetadata(Metadata):
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        values = dict(attrs)
+        if tag == "video" and values.get("poster"):
+            self.images.setdefault("poster", values["poster"])
+        if tag == "img" and "poster" in ((values.get("class") or "") + (values.get("alt") or "")).lower():
+            source = values.get("data-src") or values.get("src")
+            if source:
+                self.images.setdefault("poster", source)
+
+
+class Poster(QRunnable):
+    def __init__(self, url, image, dest):
+        super().__init__()
+        self.url, self.image, self.dest = url, image, dest
+        self.signals = Signals()
+
+    def run(self):
+        try:
+            image = self.image
+            if not image:
+                html, base = fetch(self.url, 1024*1024)
+                metadata = PosterMetadata()
+                metadata.feed(html.decode("utf-8", "replace"))
+                candidate = metadata.images.get("poster") or metadata.images.get("og:image") or metadata.images.get("twitter:image")
+                if not candidate:
+                    return
+                image = urljoin(base, candidate)
+            data, _ = fetch(image, 8*1024*1024)
+            with Image.open(io.BytesIO(data)) as picture:
+                if picture.width*picture.height <= 20000000:
+                    picture.thumbnail((480,480))
+                    temp = self.dest.with_suffix(".tmp")
+                    picture.convert("RGB").save(temp,"JPEG",quality=88)
+                    temp.replace(self.dest)
+        except (OSError, ValueError, requests.RequestException, Image.DecompressionBombError):
+            pass
+        finally:
+            self.signals.done.emit(self.url,"")
+
+
+class Watchlists(QWidget):
+    def __init__(self, room):
+        super().__init__()
+        self.room = room
+        self.file = room.data/"watchlists.json"
+        self.covers = room.data/"list-posters"
+        self.covers.mkdir(exist_ok=True)
+        try:
+            self.lists = json.loads(self.file.read_text(encoding="utf-8"))
+        except (OSError,ValueError):
+            self.lists = {"Watch later":{}}
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.setInterval(10 * 60 * 1000)
+        self.autosave_timer.timeout.connect(self.autosave)
+        self.autosave_timer.start()
+        self.jobs = {}
+        self.pending = None
+        self.added_notices = {}
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(36,28,36,24)
+        layout.setSpacing(20)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        room.button(row,"← Back",room.leave_lists)
+        back = QShortcut(QKeySequence("Escape"), self)
+        back.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        back.activated.connect(room.leave_lists)
+        heading = QLabel("My Lists")
+        heading.setStyleSheet("font:600 36px 'DM Sans';color:#f6f6fb")
+        row.addWidget(heading)
+        row.addStretch()
+        room.button(row,"+ New list",self.create_list).setStyleSheet(PRIMARY)
+        self.query = QLineEdit()
+        self.query.setProperty("controllerSearch", True)
+        self.query.installEventFilter(room)
+        self.query.setPlaceholderText("Search all lists and titles")
+        self.query.setClearButtonEnabled(True)
+        row.insertWidget(3,self.query)
+        room.button(row,"Import",self.import_lists)
+        room.button(row,"Export",self.export_lists)
+        self.query.textChanged.connect(self.filter_rows)
+        self.row_filters = {}
+        self.scroll = QScrollArea()
+        SmoothScroll(self.scroll)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet("QScrollArea {background:transparent;border:0}")
+        layout.addWidget(self.scroll)
+        self.rows = {}
+        self.refresh()
+
+    def autosave(self):
+        try:
+            self.save()
+        except OSError:
+            import logging
+            logging.exception("Could not autosave My Lists")
+
+    def save(self):
+        self.write_lists(self.lists)
+
+    def write_lists(self, lists):
+        tmp = self.file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(lists,ensure_ascii=False),encoding="utf-8")
+        tmp.replace(self.file)
+
+    def export_lists(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export lists", "Channelroom lists.json", "JSON files (*.json)")
+        if path:
+            try:
+                Path(path).write_text(json.dumps(self.lists, ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError as error:
+                QMessageBox.warning(self, "Export lists", str(error))
+
+    def import_lists(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import lists", "", "JSON files (*.json)")
+        if not path:
+            return
+        try:
+            imported = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            if not isinstance(imported, dict):
+                raise ValueError("Expected a collection of named lists.")
+            merged = {name: dict(entries) for name, entries in self.lists.items()}
+            for name, entries in imported.items():
+                if not name.strip() or not isinstance(entries, dict):
+                    raise ValueError("Each list needs a name and a collection of titles.")
+                target = merged.setdefault(name, {})
+                for link, title in entries.items():
+                    url = QUrl(link)
+                    if not isinstance(title, str) or not url.isValid() or url.scheme() not in ("http", "https") or not url.host() or url.userInfo():
+                        raise ValueError("A saved title or website address is invalid.")
+                    target.setdefault(link, title)
+            self.write_lists(merged)
+            self.lists = merged
+            self.refresh()
+        except (ValueError, OSError) as error:
+            QMessageBox.warning(self, "Import lists", str(error))
+
+    def create_list(self):
+        name, ok = QInputDialog.getText(self.room,"New list","List name")
+        name = name.strip()
+        if not ok or not name:
+            return None
+        if name not in self.lists:
+            self.lists[name] = {}
+            self.save()
+        self.refresh()
+        return name
+
+    def menu(self, button):
+        url = self.room.last_page
+        menu = QMenu(button)
+        menu.setStyleSheet(MENU)
+        actions = {}
+        for name, items in self.lists.items():
+            action = menu.addAction(name.replace("&","&&"))
+            action.setCheckable(True)
+            action.setChecked(url in items)
+            actions[action] = name
+        menu.addSeparator()
+        new = menu.addAction("Create new list…")
+        choice = menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+        name = self.create_list() if choice is new else actions.get(choice)
+        if name:
+            self.add(name,url)
+
+    def add(self,name,url):
+        from PyQt6.QtCore import QUrl
+        import sys
+        address = QUrl(url)
+        if address.scheme() not in ("http","https") or not address.host() or address.userInfo():
+            return
+        # Save the link immediately, even if a page has no metadata.
+        entries = self.lists[name]
+        if url in entries:
+            del entries[url]
+            self.added_notices.pop((name, url), None)
+            self.save()
+            self.refresh()
+            return
+        known_title = next((mark.get("title") for mark in self.room.history
+                            if QUrl(mark["key"]) == address and mark.get("title")), None)
+        entries[url] = known_title or address.fileName() or address.host()
+        self.save()
+        self.refresh()
+        token = object()
+        self.added_notices[name, url] = token
+        QTimer.singleShot(950, lambda: self.show_added(name, url, token))
+        self.pending = url
+        if sys.platform == "win32":
+            self.room.browser.command(9,"chrome.webview.postMessage({channelroomList:"+PAGE_INFO+"})")
+        else:
+            self.room.page.runJavaScript(PAGE_INFO,self.metadata)
+
+    def show_added(self, name, url, token):
+        key = (name, url)
+        if self.added_notices.get(key) is not token:
+            return
+        del self.added_notices[key]
+        title = self.lists.get(name, {}).get(url)
+        if title:
+            self.room.notice(f"Added {title}\nto {name}", corner=True, timeout=2400)
+
+    def repair_title(self, address, title):
+        current = QUrl(address)
+        changed = False
+        for entries in self.lists.values():
+            for link, old in entries.items():
+                saved = QUrl(link)
+                if saved == current or (saved.host() == current.host() and saved.path() == current.path()
+                        and saved.host().lower() in ("flystream.net", "www.flystream.net")
+                        and saved.path().startswith("/movie/")):
+                    if old in (saved.fileName(), saved.host(), link) and old != title:
+                        entries[link] = title
+                        changed = True
+        if changed:
+            self.save()
+            self.refresh()
+
+    def metadata(self, result):
+        from PyQt6.QtCore import QUrl
+        if not isinstance(result,dict):
+            return
+        url = bytes(QUrl(result.get("url","")).toEncoded()).decode("ascii")
+        if url != self.pending:
+            return
+        self.pending = None
+        self.room.remember_catalog(url,result.get("catalog"))
+        self.room.save()
+        for entries in self.lists.values():
+            if url in entries and isinstance(result.get("title"),str) and result["title"].strip():
+                entries[url] = result["title"].strip()[:300]
+        self.save()
+        self.refresh()
+        for (name, link), token in list(self.added_notices.items()):
+            if link == url:
+                self.show_added(name, link, token)
+        image = result.get("image")
+        if isinstance(image,str) and image.startswith(("https://","http://")) and url not in self.jobs:
+            job = Poster(url,image,cache_path(self.covers,url))
+            self.jobs[url] = job
+            job.signals.done.connect(self.poster_ready)
+            self.room.pool.start(job)
+
+    def artwork_path(self, url):
+        override = cache_path(self.room.data/"custom-art", url)
+        if override.is_file():
+            return override
+        poster = cache_path(self.covers, url)
+        if poster.exists():
+            return poster
+        frame = cache_path(self.room.resume_frames, url)
+        if frame.exists():
+            return frame
+        target = QUrl(url)
+        for entry in self.room.history:
+            other = QUrl(entry["key"])
+            for address in (target, other):
+                query = QUrlQuery(address)
+                for key in ("play", "t", "timestamp", "start"):
+                    query.removeAllQueryItems(key)
+                address.setQuery(query)
+            if target == other:
+                frame = cache_path(self.room.resume_frames, entry["key"])
+                if frame.exists():
+                    return frame
+        return self.room.assets/"icons"/"channelroom.png"
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        for entries in self.lists.values():
+            for url in entries:
+                path = cache_path(self.covers, url)
+                if not path.exists() and url not in self.jobs:
+                    job = Poster(url, "", path)
+                    self.jobs[url] = job
+                    job.signals.done.connect(self.poster_ready)
+                    self.room.pool.start(job)
+
+    def poster_ready(self,url,_):
+        self.jobs.pop(url,None)
+        path = self.artwork_path(url)
+        if path.exists():
+            icon = QIcon(str(path))
+            for grid in self.rows.values():
+                for index in range(grid.count()):
+                    item = grid.item(index)
+                    if item.data(Qt.ItemDataRole.UserRole) == url:
+                        item.setIcon(icon)
+
+    def sort_box(self,label):
+        box = QComboBox()
+        box.setAccessibleName(label)
+        box.setToolTip(label)
+        box.addItems(["Saved order","Reverse saved order","A–Z","Z–A"])
+        return box
+
+    @staticmethod
+    def ordered(keys,mode,label):
+        keys = list(keys)
+        if mode == 1:
+            keys.reverse()
+        elif mode in (2,3):
+            keys.sort(key=lambda k:label(k).casefold(),reverse=mode==3)
+        return keys
+
+    def filter_rows(self):
+        query = self.query.text().strip().casefold()
+        visible = 0
+        for name,grid in self.rows.items():
+            field,sort = self.row_controls[name]
+            local = field.text().strip().casefold()
+            self.row_filters[name] = (field.text(),sort.currentIndex())
+            matched = False
+            for i in range(grid.count()):
+                item = grid.item(i)
+                title = item.text().casefold()
+                global_match = query in name.casefold() or query in title
+                matched |= global_match
+                item.setHidden(not global_match or local not in title)
+            if grid.currentItem() and grid.currentItem().isHidden():
+                grid.setCurrentRow(next((i for i in range(grid.count()) if not grid.item(i).isHidden()),-1))
+            show = not query or matched or query in name.casefold()
+            self.sections[name].setVisible(show)
+            visible += show
+        self.no_results.setVisible(not visible)
+
+    def refresh(self):
+        content = QWidget()
+        content.setObjectName("listShelves")
+        content.setStyleSheet("QWidget#listShelves {background:#15181e;} QWidget#posterShelf {background:#22252b;border:1px solid #52555b;border-radius:14px;}")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(4,8,12,20)
+        layout.setSpacing(18)
+        self.rows.clear()
+        self.row_controls = {}
+        self.sections = {}
+        self.edit_buttons = {}
+        for name, entries in self.lists.items():
+            section = QWidget()
+            section.setObjectName("posterShelf")
+            self.sections[name] = section
+            stack = QVBoxLayout(section)
+            stack.setContentsMargins(16,12,16,12)
+            stack.setSpacing(10)
+            layout.addWidget(section)
+            header = QHBoxLayout()
+            label = QLabel(name)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setStyleSheet("font:600 25px 'DM Sans';color:#f4f6ff")
+            header.addWidget(label)
+            header.addStretch()
+            field = QLineEdit()
+            field.setProperty("controllerSearch", True)
+            field.installEventFilter(self.room)
+            field.setPlaceholderText("Search this list")
+            field.setAccessibleName("Search "+name)
+            field.setClearButtonEnabled(True)
+            field.setMaximumWidth(230)
+            sort = self.sort_box("Sort titles in "+name)
+            text,mode = self.row_filters.get(name,("",0))
+            field.setText(text)
+            sort.setCurrentIndex(mode)
+            header.addWidget(field)
+            header.addWidget(sort)
+            self.row_controls[name] = (field,sort)
+            field.textChanged.connect(self.filter_rows)
+            sort.currentIndexChanged.connect(lambda _,n=name:self.change_sort(n))
+            edit = self.room.button(header,"Edit list",lambda _, n=name: self.edit_from_button(n))
+            section.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            section.customContextMenuRequested.connect(
+                lambda point, n=name, widget=section: self.edit(n, widget.mapToGlobal(point), False)
+            )
+            self.edit_buttons[name] = edit
+            edit.setAccessibleName("Edit list "+name)
+            stack.addLayout(header)
+            grid = QListWidget()
+            self.rows[name] = grid
+            grid.setAccessibleName(name)
+            grid.setViewMode(QListView.ViewMode.IconMode)
+            grid.setWrapping(False)
+            grid.setMovement(QListView.Movement.Static)
+            grid.setFixedHeight(260)
+            grid.setIconSize(QSize(152,192))
+            grid.setGridSize(QSize(184,234))
+            grid.setStyleSheet("QListWidget {background:transparent;border:0;font:500 16px 'DM Sans'}"
+                               "QListWidget::item {margin:3px;background:#1c1f25;border:2px solid transparent;border-radius:10px;padding:5px}"
+                               "QListWidget::item:hover {background:#3a3d43}"
+                               "QListWidget::item:selected {background:#41444a;border-color:#cdd0d6}")
+            grid.setWordWrap(True)
+            SmoothScroll(grid, horizontal=True)
+            grid.itemClicked.connect(self.open_item)
+            grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            grid.customContextMenuRequested.connect(lambda point,n=name,g=grid:self.edit_at(n,g,point))
+            for key in ("Space","Return"):
+                shortcut = QShortcut(QKeySequence(key),grid)
+                shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+                shortcut.activated.connect(lambda g=grid:self.open_item(g.currentItem()))
+            for key in ("Menu", "Shift+F10"):
+                shortcut = QShortcut(QKeySequence(key), grid)
+                shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+                shortcut.activated.connect(lambda g=grid: self.open_tile_menu(g))
+            for url in self.ordered(entries,mode,entries.get):
+                title = entries[url]
+                icon = QIcon(str(self.artwork_path(url)))
+                item = QListWidgetItem(icon,title,grid)
+                item.setData(Qt.ItemDataRole.UserRole,url)
+                item.setToolTip(title)
+            stack.addWidget(grid)
+            grid.setVisible(bool(entries))
+            if entries:
+                grid.setCurrentRow(0)
+            else:
+                stack.addWidget(QLabel("No saved titles"))
+        self.no_results = QLabel("No matching lists or titles" if self.lists else "Create a list to save movies and shows.")
+        layout.addWidget(self.no_results)
+        layout.addStretch()
+        previous = self.scroll.takeWidget()
+        if previous:
+            previous.hide()
+            previous.deleteLater()
+        self.scroll.setWidget(content)
+        self.filter_rows()
+
+    def change_sort(self,name):
+        field,sort = self.row_controls[name]
+        self.row_filters[name] = (field.text(),sort.currentIndex())
+        self.refresh()
+
+    def edit_from_button(self, name):
+        button = self.edit_buttons[name]
+        self.edit(name, button.mapToGlobal(button.rect().bottomLeft()))
+
+    def edit_at(self,name,grid,point):
+        item = grid.itemAt(point)
+        if item:
+            grid.setCurrentItem(item)
+        self.edit(name,grid.viewport().mapToGlobal(point), item is not None)
+
+    def open_tile_menu(self, focus):
+        for name, grid in self.rows.items():
+            if focus and (focus is grid or grid.isAncestorOf(focus)) and grid.currentItem():
+                item = grid.currentItem()
+                grid.scrollToItem(item)
+                self.edit(name, grid.viewport().mapToGlobal(grid.visualItemRect(item).center()), True)
+                return True
+        return False
+
+    def edit(self,name,position,include_title=False):
+        grid = self.rows[name]
+        menu = QMenu(self)
+        menu.setStyleSheet(MENU)
+        rename = menu.addAction("Rename list…")
+        delete = menu.addAction("Delete list…")
+        item = grid.currentItem() if include_title else None
+        if item:
+            url = item.data(Qt.ItemDataRole.UserRole)
+            menu.addSeparator()
+            self.room.artwork_actions(menu, url)
+            backup = menu.addAction("Other ways to watch…")
+            title = menu.addAction("Rename selected title…")
+            remove = menu.addAction("Remove selected title")
+            first = menu.addAction("Move selected title to front")
+            move_to = menu.addAction("Move to another list…")
+            move_to.setEnabled(len(self.lists) > 1)
+        def apply_choice(choice):
+            if not choice:
+                return
+            entries = self.lists[name]
+            if choice == rename:
+                new,ok = QInputDialog.getText(self,"Rename list","List name",text=name)
+                new = new.strip()
+                if not ok or not new or new == name:
+                    return
+                if new in self.lists:
+                    QMessageBox.information(self,"Rename list","That list name is already in use.")
+                    return
+                self.lists = {new if k==name else k:v for k,v in self.lists.items()}
+            elif choice == delete:
+                if QMessageBox.question(self,"Delete list",f'Delete “{name}” and its saved links?',
+                                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                        QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                    return
+                del self.lists[name]
+            else:
+                if choice == backup:
+                    self.room.try_provider(url,entries[url])
+                    return
+                if choice == move_to:
+                    self.move_to_list(name, url)
+                    return
+                if choice == remove:
+                    del entries[url]
+                elif choice == first:
+                    self.lists[name] = {url:entries[url], **entries}
+                elif choice == title:
+                    new,ok = QInputDialog.getText(self,"Rename title","Title",text=entries[url])
+                    if not ok or not new.strip():
+                        return
+                    entries[url] = new.strip()
+            self.save()
+            self.refresh()
+
+        menu.triggered.connect(apply_choice)
+        self.room.show_context_menu(menu,position,grid)
+        menu.setActiveAction(rename)
+
+    def move_to_list(self, name, url):
+        from PyQt6.QtGui import QKeySequence, QShortcut
+        from PyQt6.QtWidgets import QDialog
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("Move to another list")
+        dialog.setLabelText(self.lists[name][url])
+        destinations = [target for target in self.lists if target != name]
+        if not destinations:
+            return
+        dialog.setOption(QInputDialog.InputDialogOption.UseListViewForComboBoxItems)
+        dialog.setComboBoxItems(destinations)
+        dialog.setTextValue(destinations[0])
+        shortcut = QShortcut(QKeySequence("Space"), dialog)
+        shortcut.activated.connect(dialog.accept)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        target = dialog.textValue()
+        if target not in self.lists or target == name or url not in self.lists.get(name, {}):
+            return
+        updated = {**self.lists, name: dict(self.lists[name]), target: dict(self.lists[target])}
+        updated[target].setdefault(url, updated[name].pop(url))
+        try:
+            self.write_lists(updated)
+        except OSError as error:
+            QMessageBox.warning(self, "Could not move title", str(error))
+            return
+        self.lists = updated
+        self.refresh()
+        grid = self.rows[target]
+        for index in range(grid.count()):
+            item = grid.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == url:
+                grid.setCurrentItem(item)
+                grid.scrollToItem(item)
+                grid.setFocus()
+                break
+
+    def open_item(self,item):
+        if item:
+            self.room.open_saved(item.data(Qt.ItemDataRole.UserRole),item.text())

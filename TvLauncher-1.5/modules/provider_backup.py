@@ -1,0 +1,85 @@
+"""Resolve saved title links without contacting an unavailable provider."""
+import json
+import re
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit, parse_qsl
+
+
+def search_title(title):
+    """Providers index a series by title independently of its episode label."""
+    boundary = r"(?:[\s._•·|:–—-]+|\s*\(\s*|(?=(?-i:S)\d{1,2}(?:\D|$)))"
+    episode = r"(?:episode|ep|e)[\s.]*\d+"
+    season = rf"(?:season[\s.]*|s)\d{{1,2}}(?:[\s._•·:–—-]*{episode})?"
+    suffix = rf"(?ix){boundary}(?:{season}|(?:episode|ep)[\s.]*\d+)\s*\)?[\s.•·|–—-]*$"
+    return re.sub(suffix, "", title).strip(" ._•·|–—-") or title
+
+
+def filter_route(address):
+    """Keep browse filters separate from media links and unrelated query data."""
+    parts = urlsplit(address)
+    base = urlunsplit((parts.scheme, parts.netloc, parts.path or "/", "", ""))
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    if (re.search(r"/(?:watch|play|player|episode|embed|movie|tv)/[^/]+", parts.path, re.I)
+            or any(key.casefold() in {"episode", "play", "video", "tmdb", "imdb"} for key, _ in query)):
+        return base, ""
+    filters = [(key, value) for key, value in query
+               if re.fullmatch(r"(?:filter|genre|country|region|language|year|status|sort|order|rating|category|type)(?:[_-]?(?:by|from|to|min|max)|\[\])?",
+                               key, re.I)]
+    return base, urlunsplit((parts.scheme, parts.netloc, parts.path or "/", urlencode(filters), "")) if filters else ""
+
+
+def page_key(url):
+    parts = urlsplit(url)
+    query = [(k,v) for k,v in parse_qsl(parts.query, keep_blank_values=True)
+             if k not in ("play","start","timestamp","t")]
+    return urlunsplit((parts.scheme,parts.netloc,parts.path,urlencode(query),parts.fragment))
+
+
+def media_id(url):
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower().removeprefix("www.")
+    if host == "flystream.net":
+        path = parts.path.rstrip("/")
+        movie = re.fullmatch(r"/movie/([1-9][0-9]*)",path)
+        episode = re.fullmatch(r"/tv/([1-9][0-9]*)/([0-9]+)/([1-9][0-9]*)",path)
+        if episode:
+            return ("tv", *episode.groups())
+        if movie:
+            return ("movie", movie[1])
+    if host == "themoviedb.org":
+        movie = re.fullmatch(r"/movie/([1-9][0-9]*)(?:-[^/]*)?/?",parts.path)
+        episode = re.fullmatch(r"/tv/([1-9][0-9]*)(?:-[^/]*)?/season/([0-9]+)/episode/([1-9][0-9]*)/?",parts.path)
+        if movie:
+            return ("movie",movie[1])
+        if episode:
+            return ("tv",*episode.groups())
+    if host == "vidsrc.xyz" and parts.path.rstrip("/") in ("/embed/movie","/embed/tv"):
+        query = parse_qs(parts.query)
+        keys = ("tmdb",) if parts.path.rstrip("/").endswith("movie") else ("tmdb","season","episode")
+        if all(len(query.get(key,[])) == 1 and re.fullmatch(r"[0-9]+",query[key][0]) for key in keys):
+            return (parts.path.rstrip("/").split("/")[-1], *(query[key][0] for key in keys))
+    return None
+
+
+def alternate(url):
+    identity = media_id(url)
+    if not identity:
+        return ""
+    kind,*numbers = identity
+    if (urlsplit(url).hostname or "").removeprefix("www.") == "flystream.net":
+        query = urlencode(dict(zip(("tmdb","season","episode"), numbers)))
+        return f"https://vidsrc.xyz/embed/{kind}?{query}"
+    return f"https://flystream.net/{kind}/" + "/".join(numbers)
+
+
+def search_host_matches(target, current):
+    current = current.lower().removeprefix("www.")
+    return current == target or current.endswith("." + target)
+
+
+SEARCH_SCRIPT = (Path(__file__).resolve().parents[1] / "assets" / "provider-search.js").read_text(encoding="utf-8")
+
+
+def fill_search_script(host, title, request, duration, restore=False):
+    args = (host, title, request, duration, restore)
+    return f"({SEARCH_SCRIPT.strip()})({','.join(map(json.dumps, args))})"

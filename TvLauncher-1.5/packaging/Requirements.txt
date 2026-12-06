@@ -1,0 +1,10 @@
+Channelroom for Windows
+
+Requires 64-bit Windows 10 version 2004 or later, or Windows 11. Setup displays the install size for this build on the destination page. Allow additional space for your library, artwork, and the shared Microsoft Edge WebView2 Runtime.
+
+Python, Qt, and launcher libraries are included. Setup installs WebView2 when needed. Internet access is required for that download, streaming websites, and release checks.
+
+Close Channelroom before installing an update. Uninstall through Windows Settings > Apps. Uninstall removes your Channelroom profile, including lists and playback history. Export anything you want to keep first. Windows manages the shared WebView2 runtime.
+
+If setup fails, include the error message and relevant lines from the latest Setup Log in your Windows temporary folder. Remove private information before sharing.
+https://github.com/VirdsEyeBiew/Channelroom-TV-Launcher-for-PC/issues/new
