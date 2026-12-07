@@ -19,7 +19,7 @@ from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PyQt6.QtWidgets import QInputDialog, QMessageBox, QProgressDialog
 from .styles import Styles
 
-VERSION = "1.1.28"
+VERSION = "1.1.29"
 UPDATE_INTERVAL_SECONDS = 12 * 60 * 60
 REPOSITORY = "VirdsEyeBiew/Channelroom-TV-Launcher-for-PC"
 DEFAULTS = """# Edit in Settings > Config. Save to apply changes.
@@ -436,10 +436,10 @@ class ReleaseCheck(QObject):
             releases[tag] = release
         if not releases:
             self.rollback = self.busy = False
-            self.status("No verified older installers are available.")
+            self.status(f"Current version: {VERSION}. No verified older installers are available.")
             return
         tag, accepted = QInputDialog.getItem(self.room, "Roll back Channelroom",
-            "Choose an older release. Automatic update checks will be paused in Config.",
+            f"Current version: {VERSION}\nChoose an older release. Automatic update checks will be paused in Config.",
             list(releases), editable=False)
         if not accepted:
             self.rollback = self.busy = False

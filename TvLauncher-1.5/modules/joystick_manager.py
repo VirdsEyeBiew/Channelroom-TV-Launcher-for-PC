@@ -474,8 +474,7 @@ class JoystickManager:
         direction = Qt.Key
         window = QApplication.activeWindow()
         modal = QApplication.activeModalWidget()
-        preview = getattr(modal, "preview_deadzones", None)
-        left_zone, right_zone = preview() if preview else (self.layout.left_deadzone, self.layout.right_deadzone)
+        left_zone, right_zone = self.layout.left_deadzone, self.layout.right_deadzone
         if sys.platform == "win32":
             user = ctypes.windll.user32
             from ctypes import wintypes
@@ -825,8 +824,6 @@ class JoystickManager:
                 if self.parent.settings_menu.is_open:
                     self.parent.settings_menu.close_menu()
                 else:
-                    if room.player_state is not None:
-                        room.leave_fullscreen()
                     room.open_settings()
             elif key == "keyboard" and sys.platform == "win32":
                 self.open_keyboard(room)
@@ -1241,6 +1238,9 @@ class JoystickManager:
                 key = Qt.Key.Key_Return
         if self.parent.settings_menu.is_open and not modal and window is self.parent:
             menu = self.parent.settings_menu
+            if key == Qt.Key.Key_Escape:
+                menu.close_menu()
+                return
             if key == Qt.Key.Key_Space:
                 key = Qt.Key.Key_Return
             for kind in (QKeyEvent.Type.KeyPress,QKeyEvent.Type.KeyRelease):

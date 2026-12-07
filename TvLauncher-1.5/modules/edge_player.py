@@ -173,6 +173,9 @@ class EdgePlayer(QWidget):
                 QTimer.singleShot(0,lambda:self.room.provider_failed(text) if not self.disposed else None)
             self.room.set_browser_loading(False)
         elif event == "escape":
+            if self.room.launcher.settings_menu.is_open:
+                QTimer.singleShot(0, self.room.launcher.settings_menu.close_menu)
+                return 1
             if self.room.playback_active():
                 QTimer.singleShot(0,self.room.playback_back)
                 return 1

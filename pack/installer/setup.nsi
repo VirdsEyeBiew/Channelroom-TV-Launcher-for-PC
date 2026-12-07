@@ -17,7 +17,7 @@ Var AppUpdate
 Var ExistingPath
 Var FailureMessage
 !ifndef VERSION
-!define VERSION "1.1.28"
+!define VERSION "1.1.29"
 !endif
 !include Sections.nsh
 !define STARTUPKEY "Software\Microsoft\Windows\CurrentVersion\Run"

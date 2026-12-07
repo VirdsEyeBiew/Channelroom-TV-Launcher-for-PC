@@ -600,7 +600,7 @@ class Room(QWidget):
         self.remote_forward.activated.connect(self.go_forward)
         self.escape_fullscreen.setAutoRepeat(False)
         self.escape_fullscreen.setEnabled(launcher.isFullScreen())
-        self.escape_fullscreen.activated.connect(lambda: self.finish_move(False) if self.move_source else self.leave_fullscreen())
+        self.escape_fullscreen.activated.connect(self.escape_fullscreen_or_settings)
         self.playback_fullscreen_shortcut = QShortcut(QKeySequence("F"), self)
         self.playback_fullscreen_shortcut.setAutoRepeat(False)
         self.playback_fullscreen_shortcut.activated.connect(self.toggle_playback_fullscreen)
@@ -705,7 +705,6 @@ class Room(QWidget):
         shelves.addWidget(self.resume_section, 1)
         column = QVBoxLayout(self.resume_section)
         column.setContentsMargins(12,8,12,10)
-        column.setAlignment(Qt.AlignmentFlag.AlignTop)
         column.setSpacing(8)
         heading = self.resume_heading = QLabel("Continue Watching")
         heading.setStyleSheet(f"font:600 {self.tuning['continue_watching_heading_pixels']}px 'Segoe UI'")
@@ -725,11 +724,11 @@ class Room(QWidget):
         self.history_scroll = QScrollArea()
         SmoothScroll(self.history_scroll, horizontal=True)
         self.history_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.history_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.history_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.history_scroll.setWidgetResizable(True)
         self.history_scroll.setMinimumWidth(0)
         self.history_scroll.setStyleSheet("QScrollArea, QWidget#historyCards {background:transparent}")
-        column.addWidget(self.history_scroll)
+        column.addWidget(self.history_scroll, 1)
         contents = QWidget()
         contents.setObjectName("historyCards")
         self.card_row = QGridLayout(contents)
@@ -758,7 +757,6 @@ class Room(QWidget):
         self.favorites_section.setObjectName("homeShelf")
         favorites = QVBoxLayout(self.favorites_section)
         favorites.setContentsMargins(12,8,12,10)
-        favorites.setAlignment(Qt.AlignmentFlag.AlignTop)
         favorites.setSpacing(8)
         shelves.addWidget(self.favorites_section,1)
         self.fav_label=QLabel("Favorites");self.fav_label.setStyleSheet(f"font:600 {heading_pixels}px 'Segoe UI'");favorite_header = QHBoxLayout()
@@ -779,7 +777,15 @@ class Room(QWidget):
         self.shelf=QListWidget();self.shelf.setViewMode(QListView.ViewMode.IconMode);self.shelf.setFlow(QListView.Flow.TopToBottom);self.shelf.setWrapping(True);self.shelf.setResizeMode(QListView.ResizeMode.Adjust);self.shelf.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.shelf.setFrameShape(QFrame.Shape.NoFrame)
         self.shelf.setMovement(QListView.Movement.Static);self.shelf.setItemDelegate(GridCard(self.shelf,self))
-        self.shelf.setGridSize(QSize(220,125));self.shelf.setFixedHeight(145);favorites.addWidget(self.shelf)
+        self.shelf.setGridSize(QSize(220,125))
+        self.favorite_scroll = QScrollArea()
+        self.favorite_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.favorite_scroll.setStyleSheet("QScrollArea {background:transparent}")
+        self.favorite_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.favorite_scroll.setWidgetResizable(True)
+        self.favorite_scroll.setWidget(self.shelf)
+        favorites.addWidget(self.favorite_scroll, 1)
+        self.shelf.currentItemChanged.connect(self.reveal_favorite_row)
         library_row = QHBoxLayout()
         self.library_grab = LibraryGrabTab()
         self.library_grab.dragging.connect(self.resize_library_shelves)
@@ -803,6 +809,7 @@ class Room(QWidget):
         self.active=self.shelf
         self.grid=QListWidget();self.grid.setViewMode(QListView.ViewMode.IconMode)
         self.grid.setFrameShape(QFrame.Shape.NoFrame)
+        self.grid.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.grid.setMovement(QListView.Movement.Static);self.grid.setResizeMode(QListView.ResizeMode.Adjust)
         self.grid.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.grid.setItemDelegate(GridCard(self.grid,self));self.grid.setSpacing(0)
@@ -1075,6 +1082,14 @@ class Room(QWidget):
     def leave_fullscreen(self):
         if self.player_state is not None or self.launcher.isFullScreen():
             self.toggle_window()
+
+    def escape_fullscreen_or_settings(self):
+        if self.launcher.settings_menu.is_open:
+            self.launcher.settings_menu.close_menu()
+        elif self.move_source:
+            self.finish_move(False)
+        else:
+            self.leave_fullscreen()
 
     def toggle_window(self):
         if self.exit_playback_fullscreen():
@@ -1580,14 +1595,9 @@ class Room(QWidget):
                 self.wordmark.setFont(font)
             top = 4 if compact else min(22, self.library_page.height() // 42)
             self.library_page.layout().setContentsMargins(inset,top,inset,top)
-            width = self.library_page.contentsRect().width()-2*inset if self.library_hidden else self.grid.viewport().width()
-            cols=max(1,round(width/self.size_slider.value()))
-            cw=max(160,(width-14)//cols)
-
             shelf_budget = max(160, self.library_page.height() - self.content_layout.geometry().top()
                                - (155 if self.library_hidden else 245))
             rows = self.rows_toggle.currentIndex() + 1
-            sw = min(round(cw * (self.tuning["favorites_hidden_library_scale_percent" if self.library_hidden else "favorites_scale_percent"] / 100)), max(160, int((shelf_budget / (1 if self.library_hidden else 2) - 40) / (.54 * rows))))
             available_width = self.library_page.width() - 2 * inset
             favorite_share = self.tuning["favorites_expanded_share_percent" if self.library_hidden else "favorites_home_share_percent"]
             self.shelf_layout.setStretch(0, 100 - favorite_share)
@@ -1595,31 +1605,28 @@ class Room(QWidget):
             has_history = not self.resume_section.isHidden()
             favorite_width = available_width * (favorite_share / 100 if has_history else 1)
             history_width = available_width * (1 - favorite_share / 100)
-            favorite_limit = max(160, int((favorite_width - 36) / 2))
-            history_limit = max(160, int((history_width - 36) / 2))
-            featured_width = min(round(self.size_slider.value() * self.tuning["continue_watching_width_percent"] / 100), history_limit)
-            featured_width = min(featured_width, max(160, int((shelf_budget / 2 - 60) / .55)))
-            extra = min(self.shelf_extra, max(0, shelf_budget - max(sw*.54*rows + 60, featured_width*.55 + 100)))
-            allowance = round(max(0, extra) * .35)
-            sw = max(132, min(sw + round(extra / (.54 * rows)), favorite_limit + allowance))
-            featured_width = max(132, min(featured_width + round(extra / .47), history_limit + allowance))
-            favorite_ceiling = max(sw, int((shelf_budget - 70) / (.54 * rows)))
-            history_ceiling = max(featured_width, int((shelf_budget - 110) / .47))
-            sw = min(favorite_ceiling, round(sw * self.favorite_tile_size.value() / 100))
-            featured_width = min(history_ceiling, round(featured_width * self.history_tile_size.value() / 100))
-            if self.shelf_extra <= -100 and not self.library_hidden:
-                # Keep room for two Library rows even when the shelf size sliders are high.
-                library_row = max(56, round(min(self.size_slider.value(), 255) * .54))
-                shelf_height = max(110, shelf_budget - 2 * library_row + 55)
-                sw = min(sw, max(115, round((shelf_height - 47) / (.54 * rows))))
-                featured_width = min(featured_width, max(115, round((shelf_height - 100) / .47)))
+            favorite_scale = self.tuning["favorites_hidden_library_scale_percent" if self.library_hidden else "favorites_scale_percent"]
+            sw = min(round(280 * favorite_scale * self.favorite_tile_size.value() / 10000),
+                     max(130, int(favorite_width - 36)))
+            featured_width = min(round(300 * self.tuning["continue_watching_width_percent"] * self.history_tile_size.value() / 10000),
+                                 max(132, int(history_width - 36)))
             self.shelf.setGridSize(QSize(sw,int(sw*.54)))
             self.shelf.setFixedHeight(int(sw*.54)*rows + 4 + self.shelf.horizontalScrollBar().sizeHint().height() + 2*self.shelf.frameWidth())
             self.history_card_size = QSize(featured_width, max(132, round(featured_width * .47) + 45))
             self.update_resume()
-            resume_height = self.resume_section.sizeHint().height() if not self.resume_section.isHidden() else 0
-            favorite_height = self.favorites_section.sizeHint().height() if not self.shelf.isHidden() else 0
-            self.featured_column.setFixedHeight(max(resume_height, favorite_height))
+            heights = []
+            for section, content_height in ((self.resume_section, self.history_card_size.height() + 16),
+                                             (self.favorites_section, self.shelf.height())):
+                if not section.isHidden():
+                    layout = section.layout()
+                    margins = layout.contentsMargins()
+                    chrome = margins.top() + margins.bottom() + 2 * layout.spacing()
+                    chrome += sum(layout.itemAt(i).sizeHint().height() for i in (0, 1))
+                    heights.append((chrome, content_height))
+            if heights:
+                natural_height = max(chrome + content for chrome, content in heights)
+                minimum = min(shelf_budget, max(chrome for chrome, _ in heights) + 54)
+                self.featured_column.setFixedHeight(max(minimum, min(shelf_budget, natural_height + self.shelf_extra)))
             self.library_page.layout().activate()
             self.fit_library_tiles()
             self.library_page.update()
@@ -1633,18 +1640,16 @@ class Room(QWidget):
         viewport = self.grid.viewport()
         width = max(1, viewport.width() - 14)
         preferred = self.size_slider.value()
-        if self.shelf_extra <= -100:
-            two_rows = max(1, (viewport.height() - 8) // 2)
-            row_limit = max(100, int(two_rows / .54))
-            preferred = min(preferred, row_limit)
-            columns = max(1, math.ceil(width / row_limit))
-        else:
-            columns = 1
-        columns = max(columns, round(width / preferred))
+        columns = max(1, round(width / preferred))
         cell = min(max(1, width // columns), round(preferred * 1.08))
         grid_size = QSize(cell, max(1, round(cell * .54)))
         if self.grid.gridSize() != grid_size:
             self.grid.setGridSize(grid_size)
+
+    def reveal_favorite_row(self, item, _previous):
+        if item is not None:
+            rect = self.shelf.visualItemRect(item)
+            self.favorite_scroll.ensureVisible(0, rect.center().y(), 0, rect.height() // 2)
 
     def selection(self,*args):
         if getattr(self,"notice_box",None): self.dismiss_notice()
@@ -3048,20 +3053,10 @@ class Room(QWidget):
             return
         base = getattr(self, "history_card_size", QSize(360, 240))
         width, height = base.width(), base.height()
-        margins = self.library_page.layout().contentsMargins()
-        available = self.library_page.width() - margins.left() - margins.right() - self.shelf_layout.spacing()
         rows = min(len(records), self.history_rows.currentIndex() + 1)
-        columns = math.ceil(len(records) / rows)
-        spacing = self.card_row.horizontalSpacing()
-        shelf_height = height
         if rows == 2:
             height = (height - self.card_row.verticalSpacing()) // 2
             width = max(92, round((height - 43) * 16 / 9) + 12)
-        content_width = columns * width + (columns - 1) * spacing
-        share = 1 - self.tuning["favorites_expanded_share_percent" if self.library_hidden else "favorites_home_share_percent"] / 100
-        shelf_width = max(width, int(available * share) - 24)
-        scroll_height = self.history_scroll.horizontalScrollBar().sizeHint().height() if content_width > shelf_width else 0
-        self.history_scroll.setFixedHeight(shelf_height + scroll_height)
         while len(self.cards) < len(records):
             self.make_resume_card()
         for index, (button, mark) in enumerate(zip(self.cards, records)):

@@ -783,8 +783,9 @@ class SettingsMenu(QWidget):
         layout.addWidget(network_btn)
         self.menu_items.append(network_btn)
 
-        self.website_passwords = self._create_menu_button(
+        self.website_passwords = self._create_toggle(
             "Save website passwords", "Use WebView2 to save passwords and fill sign-in forms",
+            self.config.get("save_website_passwords", False),
             self._toggle_website_passwords, icon_dir / "lock.png")
         layout.addWidget(self.website_passwords)
         self.menu_items.append(self.website_passwords)
@@ -1151,11 +1152,10 @@ class SettingsMenu(QWidget):
         return footer
         
     def _add_section_title(self, layout, text):
-        header = QPushButton("▾  " + text)
+        header = QPushButton("▸  " + text)
         header.setAccessibleName(text)
         header.setProperty("actionHeight", self.scaling.scale(50))
         header.setCheckable(True)
-        header.setChecked(True)
         layout.addWidget(header)
         self.menu_items.append(header)
         section = QWidget()
@@ -1163,6 +1163,7 @@ class SettingsMenu(QWidget):
         children.setContentsMargins(self.scaling.scale(9),0,0,self.scaling.scale(6))
         children.setSpacing(self.scaling.scale(11))
         layout.addWidget(section)
+        section.hide()
         self.section_headers[header] = section
 
         def expand(opened):
@@ -1176,19 +1177,12 @@ class SettingsMenu(QWidget):
         header.toggled.connect(expand)
         return children
 
-    def _toggle_website_passwords(self):
-        enabled = not self.launcher.config_data.get("save_website_passwords", False)
+    def _toggle_website_passwords(self, enabled):
         self.launcher.config_data["save_website_passwords"] = enabled
         self.launcher.save_config()
         browser = self.launcher.room.browser
         if hasattr(browser, "apply_password_preference"):
             browser.apply_password_preference()
-        self._refresh_website_passwords()
-
-    def _refresh_website_passwords(self):
-        enabled = self.launcher.config_data.get("save_website_passwords", False)
-        status = "On" if enabled else "Off"
-        self._update_btn_desc(self.website_passwords, f"{status}  ·  Save passwords in this app’s browser profile")
         
     def _create_menu_button(self, title, description, callback, icon_path=None):
         """Pulsante menu con supporto icone"""
@@ -2465,6 +2459,7 @@ class SettingsMenu(QWidget):
             self.startup_toggle.checkbox.setChecked(starts_at_sign_in())
         self.snap_toggle.checkbox.setChecked(config.get("gamepad_cursor_snap",False))
         self.cover_toggle.checkbox.setChecked(config.get("auto_download", True))
+        self.website_passwords.checkbox.setChecked(config.get("save_website_passwords", False))
         if hasattr(self, 'sound_toggle') and hasattr(self.sound_toggle, 'checkbox'):
             self.sound_toggle.checkbox.setChecked(config.get('sound_effects', True))
         
@@ -2508,7 +2503,6 @@ class SettingsMenu(QWidget):
             self.apps_count_label.setText(f"Library tiles: {len(launcher.room.apps.keys() - launcher.room.removed)}" if hasattr(launcher,"room") else "Library tiles")
         self._refresh_update_button(launcher)
         self._refresh_parental_control_btn()
-        self._refresh_website_passwords()
         
         parent_rect = launcher.geometry()
         parent_width = parent_rect.width()
