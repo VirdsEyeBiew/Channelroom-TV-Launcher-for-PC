@@ -1153,7 +1153,7 @@ class TVLauncher(QMainWindow):
         QTimer.singleShot(0, self._update_menu_bar_overlap_state)
 
         bounds = QApplication.primaryScreen().availableGeometry()
-        self.resize(int(bounds.width()*.85), int(bounds.height()*.85))
+        self.resize(int(bounds.width()*.93), int(bounds.height()*.93))
         self.mouse_touch = integrate_mouse_touch(self)
    
     def load_config(self):
@@ -1192,8 +1192,8 @@ class TVLauncher(QMainWindow):
             'steamgriddb_api_key': self.steamgriddb_api_key,
             'show_clock': self.config_data.get('show_clock', True),
             'auto_download': self.config_data.get('auto_download', True),
-            'desktop_gamepad': self.config_data.get('desktop_gamepad',False),
             'gamepad_cursor_snap': self.config_data.get('gamepad_cursor_snap',False),
+            'save_website_passwords': self.config_data.get('save_website_passwords',False),
             'tile_glow': self.config_data.get('tile_glow', True),
             'sound_effects': self.config_data.get('sound_effects', True),
             'fullscreen': self.config_data.get('fullscreen', True),
@@ -2141,6 +2141,9 @@ class TVLauncher(QMainWindow):
 
 
 def main():
+    import logging
+    from modules.diagnostics import recent_errors
+    logging.getLogger().addHandler(recent_errors)
     # DEVE essere impostato PRIMA di creare QApplication: senza questo flag,
     # avere un QOpenGLWidget (il video wallpaper via render API di mpv) come
     # figlio nella stessa finestra dei tile costringe Qt a un continuo

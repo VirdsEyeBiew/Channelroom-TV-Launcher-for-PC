@@ -356,101 +356,19 @@ class WeatherSettingsDialog(QDialog):
         self.launcher.config_data['weather_country_code'] = country_code
         self.launcher.config_data['weather_units'] = units
         
-        # Applica la configurazione al widget PRESERVANDO LA VISIBILITÀ
-        if hasattr(self.launcher, 'weather_widget') and self.launcher.weather_widget:
-            # Salva lo stato di visibilità corrente
-            was_visible = self.launcher.weather_widget.isVisible()
-            
-            # Applica la nuova configurazione
-            self.launcher.weather_widget.set_location(city, country_code, region)
-            self.launcher.weather_widget.set_units(units)
-            
-            # Ripristina la visibilità salvata
-            self.launcher.weather_widget.setVisible(was_visible)
-        
-        # Salva tutto nel launcher_apps.json
+        weather = getattr(self.launcher, "weather_widget", None)
+        if weather:
+            weather.set_location(city, country_code, region)
+            weather.set_units(units)
+            weather.setVisible(self.launcher.config_data.get("show_weather", False))
+            weather.fetch_weather()
+
         self.launcher.save_config()
-        
-        # Mostra conferma con dialog stilato
-        confirm_dialog = QDialog(self)
-        confirm_dialog.setWindowTitle("Settings Saved")
-        confirm_dialog.setModal(True)
-        confirm_dialog.setFixedSize(self.scaling.scale(380), self.scaling.scale(220))
-        confirm_dialog.setStyleSheet("QDialog { background-color: #1c1f25; }")
-
-        dlg_layout = QVBoxLayout(confirm_dialog)
-        dlg_layout.setSpacing(self.scaling.scale(16))
-        dlg_layout.setContentsMargins(
-            self.scaling.scale(25), self.scaling.scale(25),
-            self.scaling.scale(25), self.scaling.scale(25)
-        )
-
-        # Card contenuto
-        card = QWidget()
-        card.setStyleSheet(f"""
-            QWidget {{
-                background-color: #2a2d33;
-                border-radius: {self.scaling.scale(10)}px;
-            }}
-        """)
-        card_layout = QVBoxLayout(card)
-        card_layout.setSpacing(self.scaling.scale(8))
-        card_layout.setContentsMargins(
-            self.scaling.scale(20), self.scaling.scale(18),
-            self.scaling.scale(20), self.scaling.scale(18)
-        )
-
-        title_lbl = QLabel("✅ Settings Saved!")
-        title_lbl.setStyleSheet(f"""
-            QLabel {{
-                color: white;
-                font-size: {self.scaling.scale_font(16)}px;
-                font-weight: bold;
-                background: transparent;
-                border: none;
-            }}
-        """)
-        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        card_layout.addWidget(title_lbl)
-
-        units_label_str = 'Celsius' if units == 'metric' else 'Fahrenheit'
-        info_lbl = QLabel(f"City: {city}\nUnits: {units_label_str}\n\nWeather updated! ✓")
-        info_lbl.setStyleSheet(f"""
-            QLabel {{
-                color: #aaaaaa;
-                font-size: {self.scaling.scale_font(13)}px;
-                background: transparent;
-                border: none;
-            }}
-        """)
-        info_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        card_layout.addWidget(info_lbl)
-
-        dlg_layout.addWidget(card)
-
-        # Pulsante OK
-        ok_btn = QPushButton("OK")
-        ok_btn.setFixedHeight(self.scaling.scale(42))
-        ok_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: #2a2d33;
-                color: white;
-                border: 3px solid white;
-                border-radius: {self.scaling.scale(8)}px;
-                font-size: {self.scaling.scale_font(14)}px;
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background-color: #3f4248;
-            }}
-        """)
-        ok_btn.clicked.connect(confirm_dialog.accept)
-        dlg_layout.addWidget(ok_btn)
-
-        confirm_dialog.exec()
-        
         self.accept()
-    
+        room = getattr(self.launcher, "room", None)
+        if room:
+            room.notice("Weather settings saved", corner=True, timeout=2200)
+
     def update_confirm_focus(self):
         """Aggiorna il focus dei pulsanti (stile KeyRemapper)"""
         for i, btn in enumerate(self.confirm_buttons):
@@ -638,5 +556,6 @@ def _open_weather_settings(launcher, scaling, parent):
         print("❌ Launcher is None in _open_weather_settings!")
         return
     
-    dialog = WeatherSettingsDialog(launcher, scaling, parent)
-    dialog.exec()
+    dialog = WeatherSettingsDialog(launcher, scaling, launcher)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    dialog.open()

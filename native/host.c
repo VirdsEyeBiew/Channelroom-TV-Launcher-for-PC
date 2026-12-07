@@ -128,10 +128,18 @@ HANDLER(ICoreWebView2NavigationCompletedEventHandler,complete,ICoreWebView2 *web
          error==COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET));
     UINT64 id=0;
     CALL(args,get_NavigationId,&id);
-    if(id==H(self)->navigation_id)emit(H(self),L"complete",H(self)->navigation_url,unavailable);
+    if(id==H(self)->navigation_id)emit(H(self),L"complete",H(self)->navigation_url,
+        unavailable ? 1 : !success && status == 0 ? 2 : 0);
     return S_OK;
 }
 HANDLER(ICoreWebView2NewWindowRequestedEventHandler,popup,ICoreWebView2 *web,ICoreWebView2NewWindowRequestedEventArgs *args){
+    BOOL activated = FALSE;
+    LPWSTR uri = NULL;
+    if(SUCCEEDED(CALL(args,get_IsUserInitiated,&activated)) && activated &&
+       SUCCEEDED(CALL(args,get_Uri,&uri)) && uri){
+        emit(H(self),L"open-link",uri,0);
+        CoTaskMemFree(uri);
+    }
     return CALL(args,put_Handled,TRUE);
 }
 HANDLER(ICoreWebView2ContainsFullScreenElementChangedEventHandler,fullscreen,ICoreWebView2 *web,IUnknown *args){
@@ -275,8 +283,25 @@ API void WINAPI cr_view(Host *h,BOOL visible){
 }
 API void WINAPI cr_command(Host *h,int cmd,LPCWSTR url){
     if(!h||!h->web)return;
-    if(cmd==10 || cmd==11){
-        LPCWSTR method = cmd==10 ? L"Input.insertText" : L"Input.dispatchKeyEvent";
+    if(cmd==12){
+        ICoreWebView2Settings *settings=NULL;
+        ICoreWebView2Settings4 *passwords=NULL;
+        HRESULT hr=CALL(h->web,get_Settings,&settings);
+        if(SUCCEEDED(hr)&&settings){
+            hr=CALL(settings,QueryInterface,&IID_ICoreWebView2Settings4,(void**)&passwords);
+            CALL(settings,Release);
+        }
+        if(SUCCEEDED(hr)&&passwords){
+            BOOL enabled=url&&wcscmp(url,L"on")==0;
+            hr=CALL(passwords,put_IsPasswordAutosaveEnabled,enabled);
+            if(SUCCEEDED(hr))hr=CALL(passwords,get_IsPasswordAutosaveEnabled,&enabled);
+            CALL(passwords,Release);
+            emit(h,L"password-saving",NULL,FAILED(hr)?-1:enabled);
+        }else emit(h,L"password-saving",NULL,-1);
+        return;
+    }
+    if(cmd==10 || cmd==11 || cmd==13){
+        LPCWSTR method = cmd==10 ? L"Input.insertText" : cmd==11 ? L"Input.dispatchKeyEvent" : L"Input.dispatchMouseEvent";
         CALL(h->web,CallDevToolsProtocolMethod,method,url,NULL);
         return;
     }

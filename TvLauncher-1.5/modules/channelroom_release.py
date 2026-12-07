@@ -19,12 +19,12 @@ from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PyQt6.QtWidgets import QInputDialog, QMessageBox, QProgressDialog
 from .styles import Styles
 
-VERSION = "1.1.21"
+VERSION = "1.1.28"
 UPDATE_INTERVAL_SECONDS = 12 * 60 * 60
 REPOSITORY = "VirdsEyeBiew/Channelroom-TV-Launcher-for-PC"
 DEFAULTS = """# Edit in Settings > Config. Save to apply changes.
 [Library]
-# Valid range 1 through 12
+# Valid range 1 through 15
 continue_watching_limit = 12
 favorites_heading_pixels = 30
 
@@ -42,7 +42,7 @@ TUNING = {
     "library_heading_pixels": (28, 16, 48),
     "continue_watching_heading_pixels": (21, 16, 48),
     "continue_watching_width_percent": (142, 75, 180),
-    "favorites_home_share_percent": (45, 25, 75),
+    "favorites_home_share_percent": (39, 25, 75),
     "favorites_expanded_share_percent": (58, 25, 85),
     "dpad_acceleration_ms": (1600, 300, 4000),
     "dpad_fast_repeat_ms": (55, 30, 150),
@@ -54,8 +54,8 @@ TUNING = {
     "backdrop_leave_delay_ms": (180, 0, 2000),
     "backdrop_fade_ms": (700, 0, 3000),
     "backdrop_blur_pixels": (2, 0, 12),
-    "favorites_scale_percent": (128, 75, 200),
-    "favorites_hidden_library_scale_percent": (165, 75, 250),
+    "favorites_scale_percent": (100, 75, 200),
+    "favorites_hidden_library_scale_percent": (130, 75, 250),
 }
 
 
@@ -83,7 +83,17 @@ def preferences(data):
     try:
         if not path.exists():
             path.write_text(complete_config(DEFAULTS), encoding="utf-8")
-        config.read(path, encoding="utf-8")
+        original = text = path.read_text(encoding="utf-8")
+        for key, old in (("favorites_scale_percent", 128), ("favorites_hidden_library_scale_percent", 165),
+                         ("favorites_home_share_percent", 45)):
+            default, low, high = TUNING[key]
+            text = text.replace(f"# Range {low} to {high}\n{key} = {old}",
+                                f"# Favorites sizing ({low} to {high})\n{key} = {default}")
+        if text != original:
+            temporary = path.with_suffix(".ini.tmp")
+            temporary.write_text(text, encoding="utf-8")
+            temporary.replace(path)
+        config.read_string(text)
     except (OSError, ValueError, configparser.Error):
         config.clear()
 
@@ -97,7 +107,7 @@ def preferences(data):
         updates = config.getboolean("Updates", "check_for_releases", fallback=True)
     except ValueError:
         updates = True
-    return number("continue_watching_limit", 12, 1, 12), number("favorites_heading_pixels", 30, 16, 64), updates
+    return number("continue_watching_limit", 12, 1, 15), number("favorites_heading_pixels", 30, 16, 64), updates
 
 
 ASSET = "Channelroom-Setup-x64.exe"
@@ -527,6 +537,8 @@ class ReleaseCheck(QObject):
             self.verified.emit(str(exc))
 
     def update_failed(self, message):
+        from .diagnostics import recent_errors
+        recent_errors.note("Update or rollback failed")
         self.handoff_timer.stop()
         rollback = self.rollback or self.handoff_rollback
         self.rollback = self.handoff_rollback = False

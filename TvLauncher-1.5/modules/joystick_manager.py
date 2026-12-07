@@ -8,12 +8,33 @@ from PyQt6.QtGui import QKeyEvent
 from time import monotonic
 from PyQt6.QtCore import QPoint
 import ctypes
+from math import hypot
 from PyQt6.QtGui import QCursor
 import os
 import sys
 from PyQt6.QtWidgets import QApplication, QAbstractScrollArea, QAbstractItemView, QComboBox, QFileDialog, QMenu, QAbstractSlider, QPushButton
 os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
 from pygame._sdl2 import controller as sdl_controller
+
+DESKTOP_SHELL_CLASSES = ("CabinetWClass", "ExploreWClass", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd")
+
+
+def stick_axes(pad, mapped, first_axis):
+    axes = (first_axis, first_axis + 1)
+    if mapped:
+        return tuple(mapped.get_axis(axis) / 32768 for axis in axes)
+    if pad is None:
+        return 0.0, 0.0
+    return tuple(pad.get_axis(axis) if axis < pad.get_numaxes() else 0.0 for axis in axes)
+
+
+def adjusted_stick(x, y, percent):
+    magnitude = hypot(x, y)
+    deadzone = percent / 100
+    if magnitude <= deadzone:
+        return 0.0, 0.0
+    scale = (min(1.0, magnitude) - deadzone) / ((1 - deadzone) * magnitude)
+    return x * scale, y * scale
 
 def preferred_pad(active_id=None):
     sdl_controller.init()
@@ -238,7 +259,10 @@ class JoystickManager:
     def nearest_control(self, room, point):
         from PyQt6.QtWidgets import QAbstractButton, QLineEdit, QSlider, QWidget
         panel = self.keyboard_panel
-        scope = QApplication.activePopupWidget() or QApplication.activeModalWidget()
+        scope = QApplication.activePopupWidget()
+        if scope is None and panel and panel.isVisible() and panel.rect().contains(panel.mapFromGlobal(point)):
+            scope = panel
+        scope = scope or QApplication.activeModalWidget()
         if scope is None:
             if panel and panel.isVisible():
                 scope = panel
@@ -248,7 +272,7 @@ class JoystickManager:
                 scope = room
         browser = getattr(room, "browser", None)
         if scope is room and browser and browser.isVisible() and browser.rect().contains(browser.mapFromGlobal(point)):
-            return None
+            return browser.snap_target(point, room.tuning["control_snap_radius_pixels"]) if hasattr(browser, "snap_target") else None
         hit = QApplication.widgetAt(point)
         while hit is not None:
             if isinstance(hit, QAbstractSlider):
@@ -256,6 +280,14 @@ class JoystickManager:
             hit = hit.parentWidget()
         if not scope.rect().contains(scope.mapFromGlobal(point)):
             return None
+        if scope.property("providerChooser"):
+            view = scope.findChild(QAbstractItemView, "providerOptions")
+            if view and view.isVisible():
+                viewport = view.viewport()
+                local = viewport.mapFromGlobal(point)
+                index = view.indexAt(local)
+                if index.isValid():
+                    return viewport.mapToGlobal(QPoint(local.x(), view.visualRect(index).center().y()))
         best = None
         best_distance = None
 
@@ -328,18 +360,42 @@ class JoystickManager:
         QCursor.setPos(next_point)
         self.snap_motion = None if t >= 1 else (origin,target,start,next_point)
 
+    def pointer_delta(self, x, y, speed):
+        remaining = getattr(self, "pointer_remainder", (0.0, 0.0))
+        velocity = (x * abs(x) * speed, y * abs(y) * speed)
+        offsets = tuple(value + (rest if value * rest > 0 else 0) for value, rest in zip(velocity, remaining))
+        pixels = tuple(int(value) for value in offsets)
+        self.pointer_remainder = tuple(value - pixel for value, pixel in zip(offsets, pixels))
+        return QPoint(*pixels)
+
     def desktop_input(self, room, pad, mapped, button, x, y):
-        """Desktop pointer only, while Channelroom is running and the option is enabled."""
+        """Route Windows pointer gestures to the shell while Channelroom is running."""
         user = ctypes.windll.user32
+        from ctypes import wintypes
         self.reveal_pointer()
-        point = QCursor.pos()
-        rx, ry = (mapped.get_axis(i)/32768 if mapped else pad.get_axis(i) if pad.get_numaxes()>i else 0 for i in (0,1))
-        if max(abs(rx),abs(ry)) > .23:
-            speed = room.tuning["pointer_step_pixels"] * self.layout.speed / 100
-            QCursor.setPos(point + QPoint(round(rx*abs(rx)*speed),round(ry*abs(ry)*speed)))
-        for axis,flag,sign in ((y,0x0800,-1),(x,0x1000,1)):
-            if abs(axis)>.20:
-                user.mouse_event(flag,0,0,round(sign*axis*abs(axis)*48),0)
+        rx, ry = stick_axes(pad, mapped, 0)
+        rx, ry = adjusted_stick(rx, ry, self.layout.left_deadzone)
+        speed = room.tuning["pointer_step_pixels"] * self.layout.speed / 100
+        move = self.pointer_delta(rx, ry, speed)
+        if not move.isNull():
+            QCursor.setPos(QCursor.pos() + move)
+        point = wintypes.POINT()
+        user.GetCursorPos(ctypes.byref(point))
+        user.WindowFromPoint.argtypes = [wintypes.POINT]
+        user.WindowFromPoint.restype = wintypes.HWND
+        hit = user.WindowFromPoint(point)
+        name = ctypes.create_unicode_buffer(128)
+        user.GetClassNameW(wintypes.HWND(user.GetAncestor(hit, 2) if hit else 0), name, len(name))
+        if name.value not in DESKTOP_SHELL_CLASSES:
+            self.release_desktop_pointer()
+            self.desktop_waiting_for_neutral = True
+            self.scroll_remainder = (0.0, 0.0)
+            return
+        if getattr(self, "desktop_waiting_for_neutral", True):
+            if button(0):
+                return
+            self.desktop_waiting_for_neutral = False
+        self.scroll_wheel(x, y)
         down = button(0)
         start = getattr(self,"desktop_started",None)
         if down and start is None:
@@ -410,15 +466,16 @@ class JoystickManager:
     def room_controls(self, room):
         pad = self.joystick
         mapped = self.mapped_pad
-        if mapped:
-            button = mapped.get_button
-            x, y = (mapped.get_axis(i) / 32768 for i in (2, 3))
-        else:
-            button = lambda i: i < pad.get_numbuttons() and pad.get_button(i)
-            x, y = (pad.get_axis(i) if i < pad.get_numaxes() else 0 for i in (2, 3))
+        button = mapped.get_button if mapped else lambda i: i < pad.get_numbuttons() and pad.get_button(i)
+        x, y = stick_axes(pad, mapped, 2)
+        left = stick_axes(pad, mapped, 0)
+        triggers = stick_axes(pad, mapped, 4)
         hx, hy = pad.get_hat(0) if pad.get_numhats() else (0, 0)
         direction = Qt.Key
         window = QApplication.activeWindow()
+        modal = QApplication.activeModalWidget()
+        preview = getattr(modal, "preview_deadzones", None)
+        left_zone, right_zone = preview() if preview else (self.layout.left_deadzone, self.layout.right_deadzone)
         if sys.platform == "win32":
             user = ctypes.windll.user32
             from ctypes import wintypes
@@ -439,6 +496,7 @@ class JoystickManager:
             if pid.value != os.getpid() and not keyboard:
                 self.release_slider()
                 self.release_library_grab(room)
+                self.window_drag = None
                 self.snap_motion = None
                 self.stick_moving = False
                 self.a_pressed_at = None
@@ -447,16 +505,23 @@ class JoystickManager:
                 self.menu_hold_fired = bool(button(6))
                 self.release_keyboard_backspace()
                 self.waiting_for_pad_neutral = True
-                if (self.parent.config_data.get("desktop_gamepad", False)
-                        and name.value in ("CabinetWClass", "ExploreWClass", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd")):
-                    self.desktop_input(room, pad, mapped, button, x, y)
+                if name.value in DESKTOP_SHELL_CLASSES:
+                    self.desktop_input(room, pad, mapped, button, *adjusted_stick(x, y, self.layout.right_deadzone))
                     return
                 self.release_desktop_pointer()
+                self.desktop_waiting_for_neutral = True
+                self.pointer_remainder = (0.0, 0.0)
                 self.reveal_pointer()
                 return
             self.release_desktop_pointer()
+            self.desktop_waiting_for_neutral = True
+            if modal and modal.property("controllerInputTest"):
+                self.test_controller_input(modal, button, left, (x, y), triggers, hx, hy)
+                return
             if getattr(self, "waiting_for_pad_neutral", False):
-                if hx or hy or any(button(i) for i in range(15)):
+                if (hx or hy or any(button(i) for i in range(15)) or max(triggers) > .5
+                        or adjusted_stick(*left, max(left_zone, 12)) != (0, 0)
+                        or adjusted_stick(x, y, max(right_zone, 12)) != (0, 0)):
                     return
                 self.waiting_for_pad_neutral = False
                 self.held.clear()
@@ -468,34 +533,55 @@ class JoystickManager:
                 if pressed_keys - getattr(self,"previous_web_keys",set()):
                     self.input_device = "keyboard"
                 self.previous_web_keys = pressed_keys
-            rx, ry = ((mapped.get_axis(i) / 32768 if mapped else
-                       pad.get_axis(i) if pad.get_numaxes() > i else 0) for i in (0, 1))
+            rx, ry = adjusted_stick(*left, left_zone)
             if self.hidden_pointer_at is not None and QCursor.pos() != self.hidden_pointer_at:
                 self.reveal_pointer()
                 self.pointer_mode = True
-            if max(abs(rx), abs(ry)) > .23:
+            if rx or ry:
+                was_hidden = self.hidden_pointer_at is not None
                 self.reveal_pointer()
                 if getattr(self,"last_snap_target",None) is not None and (QCursor.pos()-self.last_snap_target).manhattanLength() > room.tuning["snap_release_distance_pixels"]:
                     self.last_snap_target = None
                 self.snap_motion = None
                 self.stick_moving = True
                 point = QCursor.pos()
-                if not self.pointer_mode:
+                if not self.pointer_mode and was_hidden and self.parent.rect().contains(self.parent.mapFromGlobal(point)) and not getattr(modal, "numpad", None):
                     center = self.highlighted_center(room)
                     if center is not None:
                         point = center
                 self.pointer_mode = True
-                window = QApplication.activeModalWidget() or self.parent
-                bounds = window.screen().geometry()
                 step = room.tuning["pointer_step_pixels"] * self.layout.speed / 100
-                px = min(bounds.right(), max(bounds.left(), point.x() + round(rx * abs(rx) * step)))
-                py = min(bounds.bottom(), max(bounds.top(), point.y() + round(ry * abs(ry) * step)))
-                QCursor.setPos(px, py)
+                move = self.pointer_delta(rx, ry, step)
+                browser = room.browser
+                if (not modal and not keyboard and .12 <= hypot(rx, ry) <= .48 and browser
+                        and browser.isVisible() and hasattr(browser, "snap_target")
+                        and self.parent.config_data.get("gamepad_cursor_snap", False)):
+                    target = browser.snap_target(point, 27)
+                    if target is not None:
+                        offset = target - point
+                        if move.x() * offset.x() + move.y() * offset.y() > 0:
+                            move += offset * .12
+                destination = point + move
+                if not move.isNull() and QApplication.screenAt(destination):
+                    room.backdrop_pointer_moved()
+                    QCursor.setPos(destination)
             elif self.stick_moving or self.snap_motion is not None:
+                self.pointer_remainder = (0.0, 0.0)
                 self.settle_cursor(room,self.parent.config_data.get("gamepad_cursor_snap",False) and not keyboard
-                                   and self.parent.screen().geometry().adjusted(3,3,-3,-3).contains(QCursor.pos()) and self.input_device == "pad" and not any(button(i) for i in range(15)))
+                                   and QApplication.screenAt(QCursor.pos()) is not None and self.input_device == "pad" and not any(button(i) for i in range(15)))
         else:
             keyboard = False
+            if modal and modal.property("controllerInputTest"):
+                self.test_controller_input(modal, button, left, (x, y), triggers, hx, hy)
+                return
+        x, y = adjusted_stick(x, y, right_zone)
+        dx = int(button(14) or hx > 0) - int(button(13) or hx < 0)
+        dy = int(button(12) or hy < 0) - int(button(11) or hy > 0)
+        numpad = getattr(modal, "numpad", None)
+        if numpad and numpad.isVisible():
+            self.pin_controls(modal, numpad, dx, dy, button(0), button(1))
+            return
+        self.pin_state = (0, 0, False, False)
         if self._handle_parental_control():
             return
         # Physical SDL Back + Start always works, including during a layout trial.
@@ -513,24 +599,28 @@ class JoystickManager:
             return
         self.recovery_since = None
         self.recovered = False
-        dx = int(button(14) or hx > 0) - int(button(13) or hx < 0)
-        dy = int(button(12) or hy < 0) - int(button(11) or hy > 0)
-        if not keyboard and max(abs(x), abs(y)) > .20:
+        if not keyboard and (x or y):
             self.scroll_stick(room, x, y)
+        else:
+            self.scroll_remainder = (0.0, 0.0)
+            self.scroll_pixel_remainder = 0.0
         arrows = {direction.Key_Left: dx < 0, direction.Key_Right: dx > 0,
                   direction.Key_Up: not dx and dy < 0, direction.Key_Down: not dx and dy > 0}
-        if dx or dy:
-            modal = QApplication.activeModalWidget()
+        from .controller_layout import KEYS, TYPING_SHORTCUTS
+        panel_open = self.keyboard_panel and self.keyboard_panel.isVisible()
+        dpad = {11: arrows[direction.Key_Up], 12: arrows[direction.Key_Down],
+                13: arrows[direction.Key_Left], 14: arrows[direction.Key_Right]}
+        navigates = any(pressed and (panel_open or KEYS.get(self.layout.bindings.get(slot)) in arrows)
+                        for slot, pressed in dpad.items())
+        if navigates:
             if not (modal and modal.property("keepPointerVisible")):
                 self.hide_pointer()
             self.snap_motion = None
             self.stick_moving = False
             self.pointer_mode = False
-        active = {key for key, down in arrows.items() if down}
-        from .controller_layout import KEYS, TYPING_SHORTCUTS
         now = pygame.time.get_ticks()
         menu_tapped = self.menu_gesture(button(6), now, room)
-        panel_open = self.keyboard_panel and self.keyboard_panel.isVisible()
+        active = {key for key, down in arrows.items() if down} if panel_open else set()
         down = button(0)
         first_press = down and self.a_pressed_at is None
         if panel_open:
@@ -558,7 +648,8 @@ class JoystickManager:
                     self.window_drag = win, pos-win.pos()
             drag = getattr(self,"window_drag",None)
             if drag:
-                if down:
+                from PyQt6 import sip
+                if down and not sip.isdeleted(drag[0]):
                     drag[0].move(QCursor.pos()-drag[1])
                     self.a_hold_fired = True
                 else:
@@ -613,8 +704,9 @@ class JoystickManager:
             elif slot == 6:
                 pressed = menu_tapped
             elif slot in (15, 16):
-                axis = slot - 11
-                pressed = mapped.get_axis(axis) > 16000 if mapped else pad.get_numaxes() > axis and pad.get_axis(axis) > .5
+                pressed = triggers[slot - 15] > (16000 / 32768 if mapped else .5)
+            elif slot in dpad:
+                pressed = dpad[slot]
             else:
                 pressed = button(slot)
             modal = QApplication.activeModalWidget()
@@ -759,7 +851,7 @@ class JoystickManager:
                             or not (web_video or room.direct and room.direct.isVisible())):
                         self.page_navigation(room, key == direction.Key_L)
                         continue
-                if key in (direction.Key_J, direction.Key_L, direction.Key_M, direction.Key_C, direction.Key_F, direction.Key_Minus, direction.Key_Equal):
+                if key in (direction.Key_J, direction.Key_L, direction.Key_M, direction.Key_C, direction.Key_F, direction.Key_K, direction.Key_Minus, direction.Key_Equal):
                     if self.parent.settings_menu.is_open or QApplication.activeModalWidget() or QApplication.activePopupWidget():
                         continue
                     if key == direction.Key_F:
@@ -786,6 +878,8 @@ class JoystickManager:
         return False
 
     def open_keyboard(self, room, target=None, preserve_focus=False):
+        if room.provider_search_running() and room.browser and room.browser.isVisible() and not QApplication.activeModalWidget():
+            return
         from .controller_layout import ControllerKeyboard
         from PyQt6.QtWidgets import QLineEdit, QTextEdit, QPlainTextEdit
         target = target or QApplication.focusWidget()
@@ -810,14 +904,20 @@ class JoystickManager:
             target.setFocus()
         self.pointer_mode = False
         if self.keyboard_panel and self.keyboard_panel.isVisible():
+            if self.keyboard_panel.native and self.keyboard_panel.target is not target:
+                self.keyboard_panel.target.command(9, "window.__channelroomSuggestions?.(false)")
             self.keyboard_panel.target = target
             self.keyboard_panel.native = native
-            self.keyboard_panel.native_prefix = ""
+            self.keyboard_panel.native_prefix = None
+            if native:
+                target.command(9, "window.__channelroomSuggestions?.(true)")
             return
         panel = ControllerKeyboard(room,target,native)
         self.keyboard_panel = panel
-        panel.destroyed.connect(lambda: setattr(self,"keyboard_panel",None))
+        panel.destroyed.connect(lambda: setattr(self,"keyboard_panel",None) if self.keyboard_panel is panel else None)
         panel.show()
+        if native:
+            target.command(9, "window.__channelroomSuggestions?.(true)")
 
     def a_gesture(self, down, now):
         if down:
@@ -833,6 +933,27 @@ class JoystickManager:
             if tap:
                 return 0
         return None
+
+    def test_controller_input(self, dialog, button, left, right, triggers, hx, hy):
+        pressed = {slot for slot in range(15) if button(slot)}
+        pressed.update(slot for slot, active in ((11, hy > 0), (12, hy < 0), (13, hx < 0), (14, hx > 0)) if active)
+        pressed.update(slot for slot, value in enumerate(triggers, 15) if value > .5)
+        if not getattr(self, "testing_controller", False):
+            self.reveal_pointer()
+            self.snap_motion = None
+            self.stick_moving = False
+            self.a_pressed_at = self.menu_pressed_at = None
+            self.release_keyboard_backspace()
+            self.release_slider()
+            self.release_library_grab(self.parent.room)
+            self.window_drag = None
+            self.testing_controller = True
+            dialog.finished.connect(self.finish_controller_input_test)
+        dialog.sample((left, right), pressed)
+
+    def finish_controller_input_test(self):
+        self.testing_controller = False
+        self.waiting_for_pad_neutral = True
 
     def menu_gesture(self, down, now, room):
         if down:
@@ -869,6 +990,7 @@ class JoystickManager:
             editor.reject()
         defaults = {slot:spec[1] for slot,spec in CONTROLS.items()}
         self.layout.speed, self.layout.bindings = 100, defaults
+        self.layout.left_deadzone, self.layout.right_deadzone = self.layout.DEFAULT_DEADZONES
         self.pointer_mode = False
         self.held.clear()
         self.repeat_at.clear()
@@ -878,6 +1000,34 @@ class JoystickManager:
         except OSError:
             message = "Default controller layout restored for this session"
         room.notice(message, top=True)
+
+    def pin_controls(self, modal, numpad, dx, dy, select, back):
+        old_x, old_y, selecting, backing = getattr(self, "pin_state", (0, 0, False, False))
+        self.pin_state = (dx, dy, select, back)
+        if (dx or dy) and (dx, dy) != (old_x, old_y):
+            self.pointer_mode = False
+            numpad.move_focus(dy if not dx else 0, dx)
+        if select and not selecting:
+            if self.pointer_mode:
+                point = QCursor.pos()
+                widget = modal.childAt(modal.mapFromGlobal(point))
+                if isinstance(widget, QPushButton) and widget.isEnabled():
+                    widget.click()
+            else:
+                numpad.press_focused()
+        if back and not backing and getattr(modal, "mode", None) != "boot":
+            modal.reject()
+
+    def scroll_wheel(self, x, y):
+        remaining_x, remaining_y = getattr(self, "scroll_remainder", (0.0, 0.0))
+        increments = []
+        for axis, remaining, flag, sign in ((x, remaining_x, 0x1000, 1), (y, remaining_y, 0x0800, -1)):
+            total = (remaining if remaining * axis > 0 else 0) + axis * abs(axis) * 95
+            steps = int(total / 120)
+            if steps:
+                ctypes.windll.user32.mouse_event(flag, 0, 0, sign * steps * 120, 0)
+            increments.append(total - steps * 120)
+        self.scroll_remainder = tuple(increments)
 
     def scroll_stick(self, room, x, y):
         point = QCursor.pos()
@@ -893,13 +1043,8 @@ class JoystickManager:
             home = scope is room.library_page
             if not home:
                 targets.append(QApplication.focusWidget() if QApplication.focusWidget() and scope.isAncestorOf(QApplication.focusWidget()) else None)
-            if not modal and self.keyboard_panel and self.keyboard_panel.isVisible() and room.browser and room.browser.isVisible():
-                room.browser.command(9, f"window.scrollBy({round(x * abs(x) * 28)}, {round(y * abs(y) * 28)})")
-                return
             if not modal and room.browser and room.browser.isVisible() and room.browser.rect().contains(room.browser.mapFromGlobal(point)) and sys.platform == "win32":
-                for axis, flag, sign in ((y, 0x0800, -1), (x, 0x1000, 1)):
-                    if abs(axis) > .20:
-                        ctypes.windll.user32.mouse_event(flag, 0, 0, round(sign*axis*abs(axis)*48), 0)
+                self.scroll_wheel(x, y)
                 return
             if not home:
                 targets.extend(scope.findChildren(QAbstractScrollArea))
@@ -918,7 +1063,11 @@ class JoystickManager:
                                 widget.setHorizontalScrollMode(mode)
                             else:
                                 widget.setVerticalScrollMode(mode)
-                        bar.setValue(bar.value() + round(axis * abs(axis) * 24))
+                        previous = getattr(self, "scroll_pixel_remainder", 0.0)
+                        amount = (previous if previous * axis > 0 else 0) + axis * abs(axis) * 23
+                        pixels = int(amount)
+                        self.scroll_pixel_remainder = amount - pixels
+                        bar.setValue(bar.value() + pixels)
                         return
                 widget = widget.parentWidget()
 
@@ -976,7 +1125,7 @@ class JoystickManager:
         if window is None and QApplication.activePopupWidget() is None:
             return
         target = QApplication.activePopupWidget() or QApplication.focusWidget() or window
-        if modal and not QApplication.activePopupWidget() and target is not modal and not modal.isAncestorOf(target):
+        if modal and not QApplication.activePopupWidget() and (target is modal or not modal.isAncestorOf(target)):
             target = modal.focusWidget() or modal
         if target is self.parent and not self.parent.settings_menu.is_open and room.stack.currentWidget() is room.library_page and room.active.isVisible():
             target = room.active
@@ -989,6 +1138,55 @@ class JoystickManager:
             for kind in (QKeyEvent.Type.KeyPress, QKeyEvent.Type.KeyRelease):
                 if QApplication.activePopupWidget() is popup:
                     QApplication.sendEvent(receiver, QKeyEvent(kind, key, Qt.KeyboardModifier.NoModifier))
+            return
+        if modal and modal.property("tvSetup"):
+            controls = [button for button in modal.findChildren(QPushButton) if button.isVisible()]
+            index = controls.index(target) if target in controls else 0
+            if key == Qt.Key.Key_Escape:
+                modal.reject()
+            elif key in (Qt.Key.Key_Return, Qt.Key.Key_Space):
+                controls[index].click()
+            elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Left, Qt.Key.Key_Right):
+                offset = -1 if key in (Qt.Key.Key_Up, Qt.Key.Key_Left) else 1
+                controls[(index + offset) % len(controls)].setFocus()
+            return
+        if modal and modal.property("shelfManager"):
+            from PyQt6.QtWidgets import QListWidget, QSlider
+            slider = modal.findChild(QSlider)
+            entries = modal.findChild(QListWidget)
+            buttons = [button for button in modal.findChildren(QPushButton) if button.isEnabled()]
+            if key == Qt.Key.Key_Escape:
+                modal.reject()
+                return
+            if target is slider and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                (entries if entries.count() else buttons[0]).setFocus()
+                return
+            if (target is entries and key == Qt.Key.Key_Up and entries.currentRow() <= 0):
+                slider.setFocus()
+                return
+            if (target is entries and key == Qt.Key.Key_Down and entries.currentRow() + 1 >= entries.count()):
+                buttons[0].setFocus()
+                return
+            if target in buttons and key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up):
+                offset = -1 if key == Qt.Key.Key_Left else 1
+                (entries if key == Qt.Key.Key_Up else buttons[(buttons.index(target) + offset) % len(buttons)]).setFocus()
+                return
+        if modal and modal.property("screensaverChooser"):
+            from PyQt6.QtWidgets import QDialogButtonBox, QSpinBox
+            idle = modal.findChild(QSpinBox)
+            footer = modal.findChild(QDialogButtonBox)
+            controls = [idle, footer.button(QDialogButtonBox.StandardButton.Save),
+                        footer.button(QDialogButtonBox.StandardButton.Cancel)]
+            if key == Qt.Key.Key_Escape:
+                modal.reject()
+            elif key in (Qt.Key.Key_Space, Qt.Key.Key_Return):
+                (target if target in controls[1:] else controls[1]).click()
+            elif target is idle and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                idle.stepBy(1 if key == Qt.Key.Key_Up else -1)
+            elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+                index = controls.index(target) if target in controls else 0
+                offset = -1 if key in (Qt.Key.Key_Left, Qt.Key.Key_Up) else 1
+                controls[(index + offset) % len(controls)].setFocus()
             return
         if modal and modal.property("displayChooser"):
             from PyQt6.QtWidgets import QDialogButtonBox
@@ -1163,15 +1361,38 @@ class JoystickManager:
         Deve essere il primo handler — blocca tutto il resto finché il dialog è aperto."""
         # Metodo 1: flag esplicito sul launcher (affidabile su Linux con FramelessWindowHint)
         # Metodo 2: activeWindow() — fallback per Windows dove funziona correttamente
+        active = QApplication.activeModalWidget() or QApplication.activeWindow()
         active_via_flag = getattr(self.parent, 'parental_control_dialog_active', False)
         if not active_via_flag:
             from PyQt6.QtWidgets import QDialog
-            active = QCoreApplication.instance().activeWindow()
             if not isinstance(active, QDialog):
                 return False
             if not any(c.__name__ in ("PinEntryDialog", "PinRecoveryDialog", "PinSetupDialog")
                        for c in type(active).__mro__):
                 return False
+
+        numpad = getattr(active, "numpad", None)
+        if numpad and numpad.isVisible():
+            if QApplication.applicationState() != Qt.ApplicationState.ApplicationActive:
+                return True
+            pad, mapped = self.joystick, self.mapped_pad
+            pressed = mapped.get_button if mapped else lambda i: i < pad.get_numbuttons() and pad.get_button(i)
+            hx, hy = pad.get_hat(0) if pad.get_numhats() else (0, 0)
+            axes = [mapped.get_axis(i) / 32768 if mapped else pad.get_axis(i) if i < pad.get_numaxes() else 0
+                    for i in (0, 1)]
+            x, y = adjusted_stick(*axes, self.layout.left_deadzone)
+            if x or y:
+                self.pointer_mode = True
+                self.reveal_pointer()
+                point = QCursor.pos()
+                bounds = active.screen().geometry()
+                speed = 24 * self.layout.speed / 100
+                QCursor.setPos(min(bounds.right(), max(bounds.left(), point.x() + round(x * abs(x) * speed))),
+                               min(bounds.bottom(), max(bounds.top(), point.y() + round(y * abs(y) * speed))))
+            dx = int(pressed(14) or hx > 0) - int(pressed(13) or hx < 0)
+            dy = int(pressed(12) or hy < 0) - int(pressed(11) or hy > 0)
+            self.pin_controls(active, numpad, dx, dy, pressed(0), pressed(1))
+            return True
 
         hat      = self.joystick.get_hat(0) if self.joystick.get_numhats() > 0 else (0, 0)
         y_axis   = self.joystick.get_axis(1)

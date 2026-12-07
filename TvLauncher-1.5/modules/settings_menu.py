@@ -506,6 +506,7 @@ class SettingsMenu(QWidget):
         self.is_open = False
         self.current_index = 0
         self.menu_items = []
+        self.section_headers = {}
         self.launcher = None
         
         self.config = {
@@ -514,7 +515,6 @@ class SettingsMenu(QWidget):
             'auto_download': True,
             'fullscreen': True,
             'gamepad_cursor_snap': False,
-            'desktop_gamepad': False,
             'tile_glow': True,
             'auto_change_wallpaper': False,
             'carousel_vertical_position': 50,
@@ -659,7 +659,9 @@ class SettingsMenu(QWidget):
         layout.setSpacing(self.scaling.scale(15))
         
         # ACTIONS 
-        self._add_section_title(layout, "Quick Actions")
+        sections = layout
+        self.section_headers.clear()
+        layout = self._add_section_title(sections, "Library and artwork")
         
         icon_dir = Path("assets/icons")
         
@@ -668,7 +670,6 @@ class SettingsMenu(QWidget):
             ("Scan Programs", "Find installed apps", self._handle_scan, icon_dir / "search.png"),
             ("Add App", "Manually add an app", self._handle_add_app, icon_dir / "plus.png"),
             ("Download Covers Now", "Get images for existing apps", self._handle_download_covers, icon_dir / "download.png"),
-            ("Set Background", "Preview wallpapers or browse your files", self._handle_background, icon_dir / "image.png"),
         ]
         
         for title, desc, callback, icon_path in actions:
@@ -676,38 +677,6 @@ class SettingsMenu(QWidget):
             layout.addWidget(btn)
             self.menu_items.append(btn)
 
-        # Video Wallpaper (streaming, stile Projectivy Overflight)
-        from modules.video_wallpaper_dialog import add_video_wallpaper_button_to_settings
-        add_video_wallpaper_button_to_settings(self, self.launcher, layout, self.menu_items, icon_dir)
-
-        #  UPDATE AVAILABLE 
-        
-        self.update_available_btn = self._create_menu_button(
-            "Update Available",
-            "Checking...",
-            self._handle_open_update,
-            str(icon_dir / "update.png")
-        )
-        self.update_available_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: #1a3a4a;
-                border: 2px solid #cdd0d6;
-                border-radius: {self.scaling.scale(16)}px;
-                text-align: left;
-            }}
-            QPushButton:hover {{
-                background-color: #1e4a5e;
-                border-color: #81d4fa;
-            }}
-        """)
-        self.update_available_btn.setVisible(False)
-        layout.addWidget(self.update_available_btn)
-        self.menu_items.append(self.update_available_btn)
-
-        
-        #  APPEARANCE  
-        layout.addSpacing(self.scaling.scale(20))
-        self._add_section_title(layout, "Appearance")
         manage_cat_btn = self._create_menu_button(
             "Manage Categories",
             "Customize names, icons, and colors",
@@ -718,6 +687,39 @@ class SettingsMenu(QWidget):
         self.menu_items.append(manage_cat_btn)
 
         
+        self.cover_toggle = self._create_toggle(
+            "Automatic cover downloads", "Fetch missing app and website covers in the background",
+            self.config.get("auto_download", True),
+            lambda value: self._handle_toggle("auto_download", value), icon_dir / "download.png")
+        layout.addWidget(self.cover_toggle)
+        self.menu_items.append(self.cover_toggle)
+        startup_category = self._create_menu_button(
+            "Startup category", "Choose the Library filter used at launch",
+            lambda: self.launcher.room.choose_start_category(), icon_dir / "config_files.png")
+        layout.addWidget(startup_category)
+        self.menu_items.append(startup_category)
+
+        #  APPEARANCE
+        layout = self._add_section_title(sections, "Appearance")
+        background = self._create_menu_button(
+            "Set Background", "Preview wallpapers or browse your files", self._handle_background, icon_dir / "image.png")
+        layout.addWidget(background)
+        self.menu_items.append(background)
+        # Video Wallpaper (streaming, stile Projectivy Overflight)
+        from modules.video_wallpaper_dialog import add_video_wallpaper_button_to_settings
+        add_video_wallpaper_button_to_settings(self, self.launcher, layout, self.menu_items, icon_dir)
+
+        # Toggle per auto-cambio wallpaper
+        self.wallpaper_toggle = self._create_toggle(
+            "Auto-change Wallpaper",
+            "Random wallpaper every 5 minutes",
+            self.config.get('auto_change_wallpaper', False),
+            lambda val: self._handle_wallpaper_toggle(val),
+            icon_dir / "wallpaper.png"
+        )
+        layout.addWidget(self.wallpaper_toggle)
+        self.menu_items.append(self.wallpaper_toggle)
+
         self.clock_toggle = self._create_toggle(
             "Show Clock",
             "Display time and date in header",
@@ -746,78 +748,15 @@ class SettingsMenu(QWidget):
         self.menu_items.append(self.weather_btn)
 
         #  BEHAVIOR 
-        layout.addSpacing(self.scaling.scale(20))
-        self._add_section_title(layout, "Behavior")
+        layout = self._add_section_title(sections, "Display and behavior")
         
-        for title, description, callback in (
-            ("Config","Edit launcher settings and apply them when you save",lambda: self.launcher.room.edit_config()),
-            ("Check for updates","Download, apply, and restart if an update is available",lambda: self.launcher.room.release_check.check(True)),
-            ("Roll back Channelroom","Install an older official release and pause automatic update checks",lambda: self.launcher.room.release_check.choose_rollback()),
-            ("TV setup","Review your screen, aspect ratio, and controller",lambda: self.launcher.room.tv_setup()),
-            ("Display","Choose a screen and aspect ratio",lambda: self.launcher.room.choose_display()),
-            ("Browser rendering","Change how websites are drawn if pages appear blank or flicker",lambda: self.launcher.room.choose_rendering()),
-        ):
-            button = self._create_menu_button(title,description,callback,str(icon_dir / ("config_files.png" if title == "Config" else "fullscreen.png")))
-            layout.addWidget(button)
-            self.menu_items.append(button)
-            if title == "Check for updates":
-                self.update_check_button = button
-                self.update_status = QLabel()
-                self.update_status.setStyleSheet(f"color:#f2f6fc; font-size:{max(20,self.scaling.scale_font(18))}px; font-weight:600; padding:8px;")
-                self.update_status.setWordWrap(True)
-                self.update_status.setTextFormat(Qt.TextFormat.PlainText)
-                self.update_status.hide()
-                layout.addWidget(self.update_status)
-                self.update_action = QPushButton("Retry download and restart")
-                self.update_action.setMinimumHeight(48)
-                self.update_action.setCursor(Qt.CursorShape.PointingHandCursor)
-                self.update_action.clicked.connect(lambda: self.launcher.room.release_check.apply_inline())
-                layout.addWidget(self.update_action)
-                self.update_action.hide()
-        from PyQt6.QtCore import QSettings
-        update_preferences = QSettings("Channelroom", "ReleaseCheck")
-        downloads_toggle = self._create_toggle(
-            "Find installers in Downloads", "Check this account’s Downloads folder locally for Channelroom setup files",
-            update_preferences.value("scan_downloads", True, type=bool),
-            lambda enabled: update_preferences.setValue("scan_downloads", enabled), icon_dir / "download.png")
-        layout.addWidget(downloads_toggle)
-        self.menu_items.append(downloads_toggle)
+        display_button = self._create_menu_button("Display","Choose a screen and aspect ratio",lambda: self.launcher.room.choose_display(), icon_dir / "fullscreen.png")
+        layout.addWidget(display_button)
+        self.menu_items.append(display_button)
         saver_button = self._create_menu_button("Screensaver", "Set the library idle delay",
                                                 lambda: self.launcher.room.configure_screensaver(), str(icon_dir / "clock.png"))
         layout.addWidget(saver_button)
         self.menu_items.append(saver_button)
-        if sys.platform == "win32":
-            self.startup_toggle = self._create_toggle(
-                "Start Channelroom on Windows Startup", "Launch automatically for this Windows account",
-                starts_at_sign_in(), self.change_sign_in_startup, icon_dir / "fullscreen.png")
-            layout.addWidget(self.startup_toggle)
-            self.menu_items.append(self.startup_toggle)
-        self.desktop_toggle = self._create_toggle("File Explorer gamepad pointer", "Use the sticks and A in File Explorer and on the Windows desktop while Channelroom is running",
-            self.config.get("desktop_gamepad",False), lambda value:self._handle_toggle("desktop_gamepad",value), icon_dir/"gamepad-connected.png")
-        layout.addWidget(self.desktop_toggle)
-        self.menu_items.append(self.desktop_toggle)
-        self.snap_toggle = self._create_toggle(
-            "Snap gamepad cursor to controls", "Center the pointer on a nearby control when you release the left stick",
-            self.config.get("gamepad_cursor_snap",False),
-            lambda value:self._handle_toggle("gamepad_cursor_snap",value), icon_dir / "fullscreen.png")
-        layout.addWidget(self.snap_toggle)
-        self.menu_items.append(self.snap_toggle)
-        self.cover_toggle = self._create_toggle(
-            "Automatic cover downloads", "Fetch missing app and website covers in the background",
-            self.config.get("auto_download", True),
-            lambda value: self._handle_toggle("auto_download", value), icon_dir / "download.png")
-        layout.addWidget(self.cover_toggle)
-        self.menu_items.append(self.cover_toggle)
-        self.sound_toggle = self._create_toggle(
-            "Sound Effects",
-            "Play sounds on navigation",
-            self.config['sound_effects'],
-            lambda val: self._handle_toggle('sound_effects', val),
-            icon_dir / "sound.png"
-        )
-        layout.addWidget(self.sound_toggle)
-        self.menu_items.append(self.sound_toggle)
-        
         self.fullscreen_toggle = self._create_toggle(
             "Always Fullscreen",
             "Fullscreen/minimize while launching apps",
@@ -829,21 +768,12 @@ class SettingsMenu(QWidget):
         layout.addWidget(self.fullscreen_toggle)
         self.menu_items.append(self.fullscreen_toggle)
 
-        # Toggle per auto-cambio wallpaper
-        self.wallpaper_toggle = self._create_toggle(
-            "Auto-change Wallpaper",
-            "Random wallpaper every 5 minutes",
-            self.config.get('auto_change_wallpaper', False),
-            lambda val: self._handle_wallpaper_toggle(val),
-            icon_dir / "wallpaper.png"
-        )
-        layout.addWidget(self.wallpaper_toggle)
-        self.menu_items.append(self.wallpaper_toggle)
-        
         # ADVANCED 
-        layout.addSpacing(self.scaling.scale(20))
-        self._add_section_title(layout, "Advanced")
+        layout = self._add_section_title(sections, "Web and network")
 
+        browser_rendering = self._create_menu_button("Browser rendering","Change how websites are drawn if pages appear blank or flicker",lambda: self.launcher.room.choose_rendering(), icon_dir / "fullscreen.png")
+        layout.addWidget(browser_rendering)
+        self.menu_items.append(browser_rendering)
         network_btn = self._create_menu_button(
             "Network Settings",
             "Configure WiFi, Ethernet, Bluetooth",
@@ -853,6 +783,42 @@ class SettingsMenu(QWidget):
         layout.addWidget(network_btn)
         self.menu_items.append(network_btn)
 
+        self.website_passwords = self._create_menu_button(
+            "Save website passwords", "Use WebView2 to save passwords and fill sign-in forms",
+            self._toggle_website_passwords, icon_dir / "lock.png")
+        layout.addWidget(self.website_passwords)
+        self.menu_items.append(self.website_passwords)
+
+        layout = self._add_section_title(sections, "Input and system")
+
+        tv_setup_button = self._create_menu_button("TV setup","Open keybinds and controller tools",lambda: self.launcher.room.tv_setup(), icon_dir / "fullscreen.png")
+        layout.addWidget(tv_setup_button)
+        self.menu_items.append(tv_setup_button)
+        self.snap_toggle = self._create_toggle(
+            "Snap gamepad cursor to controls", "Gently center the pointer on nearby app and website controls",
+            self.config.get("gamepad_cursor_snap",False),
+            lambda value:self._handle_toggle("gamepad_cursor_snap",value), icon_dir / "fullscreen.png")
+        layout.addWidget(self.snap_toggle)
+        self.menu_items.append(self.snap_toggle)
+        self.sound_toggle = self._create_toggle(
+            "Sound Effects",
+            "Play sounds on navigation",
+            self.config['sound_effects'],
+            lambda val: self._handle_toggle('sound_effects', val),
+            icon_dir / "sound.png"
+        )
+        layout.addWidget(self.sound_toggle)
+        self.menu_items.append(self.sound_toggle)
+
+        if sys.platform == "win32":
+            self.startup_toggle = self._create_toggle(
+                "Start Channelroom on Windows Startup", "Launch automatically for this Windows account",
+                starts_at_sign_in(), self.change_sign_in_startup, icon_dir / "fullscreen.png")
+            layout.addWidget(self.startup_toggle)
+            self.menu_items.append(self.startup_toggle)
+        config_button = self._create_menu_button("Config","Edit launcher settings and apply them when you save",lambda: self.launcher.room.edit_config(), icon_dir / "fullscreen.png")
+        layout.addWidget(config_button)
+        self.menu_items.append(config_button)
         # Key Remapper 
         keyremap_btn = self._create_menu_button(
             "Keyboard layout",
@@ -868,10 +834,16 @@ class SettingsMenu(QWidget):
             self._handle_controller_layout, icon_dir / "gamepad-connected.png")
         layout.addWidget(controller_btn)
         self.menu_items.append(controller_btn)
+        from .controller_layout import ControllerInputDialog
+        tester = self._create_menu_button(
+            "Test controller", "See live stick movement, deadzones and button presses",
+            lambda: ControllerInputDialog(self.launcher, self.launcher.joystick_manager).open(),
+            icon_dir / "gamepad-connected.png")
+        layout.addWidget(tester)
+        self.menu_items.append(tester)
 
         from .profile_backup import profile_dialog
         for title, desc, callback, icon in (
-            ("Startup category", "Choose the Library filter used at launch", lambda: self.launcher.room.choose_start_category(), "config_files.png"),
             ("Back up profile", "Save library, lists, history, controls and custom artwork", lambda: profile_dialog(self.launcher.room, False), "backup.png"),
             ("Restore profile", "Load a Channelroom profile backup on next launch", lambda: profile_dialog(self.launcher.room, True), "restore.png"),
         ):
@@ -928,19 +900,83 @@ class SettingsMenu(QWidget):
         self.menu_items.append(self.parental_control_btn)
         
 
+        layout = self._add_section_title(sections, "Updates")
+        #  UPDATE AVAILABLE
+
+        self.update_available_btn = self._create_menu_button(
+            "Update Available",
+            "Checking...",
+            self._handle_open_update,
+            str(icon_dir / "update.png")
+        )
+        self.update_available_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: #1a3a4a;
+                border: 2px solid #cdd0d6;
+                border-radius: {self.scaling.scale(16)}px;
+                text-align: left;
+            }}
+            QPushButton:hover {{
+                background-color: #1e4a5e;
+                border-color: #81d4fa;
+            }}
+        """)
+        self.update_available_btn.setVisible(False)
+        layout.addWidget(self.update_available_btn)
+        self.menu_items.append(self.update_available_btn)
+
+
+        for title, description, callback in (
+            ("Check for updates","Download, apply, and restart if an update is available",lambda: self.launcher.room.release_check.check(True)),
+            ("Roll back Channelroom","Install an older official release and pause automatic update checks",lambda: self.launcher.room.release_check.choose_rollback()),
+        ):
+            button = self._create_menu_button(title,description,callback,str(icon_dir / ("config_files.png" if title == "Config" else "fullscreen.png")))
+            layout.addWidget(button)
+            self.menu_items.append(button)
+            if title == "Check for updates":
+                self.update_check_button = button
+                self.update_status = QLabel()
+                self.update_status.setStyleSheet(f"color:#f2f6fc; font-size:{max(20,self.scaling.scale_font(18))}px; font-weight:600; padding:8px;")
+                self.update_status.setWordWrap(True)
+                self.update_status.setTextFormat(Qt.TextFormat.PlainText)
+                self.update_status.hide()
+                layout.addWidget(self.update_status)
+                self.update_action = QPushButton("Retry download and restart")
+                self.update_action.setMinimumHeight(48)
+                self.update_action.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.update_action.clicked.connect(lambda: self.launcher.room.release_check.apply_inline())
+                layout.addWidget(self.update_action)
+                self.update_action.hide()
+        from PyQt6.QtCore import QSettings
+        update_preferences = QSettings("Channelroom", "ReleaseCheck")
+        downloads_toggle = self._create_toggle(
+            "Find installers in Downloads", "Check this account’s Downloads folder locally for Channelroom setup files",
+            update_preferences.value("scan_downloads", True, type=bool),
+            lambda enabled: update_preferences.setValue("scan_downloads", enabled), icon_dir / "download.png")
+        layout.addWidget(downloads_toggle)
+        self.menu_items.append(downloads_toggle)
         # INFO 
-        layout.addSpacing(self.scaling.scale(20))
-        self._add_section_title(layout, "Information")
+        layout = self._add_section_title(sections, "Information")
         
         info_widget = self._create_info_widget()
         layout.addWidget(info_widget)
 
         if hasattr(info_widget, 'update_btn'):
             self.menu_items.append(info_widget.update_btn)
+        diagnostics = self._create_menu_button(
+            "Copy diagnostics", "Copy version, display, controller and recent error categories",
+            self._copy_diagnostics, icon_dir / "backup.png")
+        layout.addWidget(diagnostics)
+        self.menu_items.append(diagnostics)
         
-        layout.addStretch()
+        sections.addStretch()
         
         return content
+
+    def _copy_diagnostics(self):
+        from .diagnostics import diagnostic_text
+        QApplication.clipboard().setText(diagnostic_text(self.launcher))
+        self.launcher.room.notice("Diagnostics copied", corner=True, timeout=2200)
 
     def _handle_wallpaper_toggle(self, enabled):
         """Gestisce il toggle del cambio automatico wallpaper"""
@@ -1115,15 +1151,44 @@ class SettingsMenu(QWidget):
         return footer
         
     def _add_section_title(self, layout, text):
-        """Titolo sezione con stile coerente"""
-        title = QLabel(text)
-        title.setStyleSheet(f"""
-            color: #888;
-            font-size: {self.scaling.scale_font(14)}px;
-            font-weight: bold;
-            padding: {self.scaling.scale(10)}px 0px {self.scaling.scale(5)}px 0px;
-        """)
-        layout.addWidget(title)
+        header = QPushButton("▾  " + text)
+        header.setAccessibleName(text)
+        header.setProperty("actionHeight", self.scaling.scale(50))
+        header.setCheckable(True)
+        header.setChecked(True)
+        layout.addWidget(header)
+        self.menu_items.append(header)
+        section = QWidget()
+        children = QVBoxLayout(section)
+        children.setContentsMargins(self.scaling.scale(9),0,0,self.scaling.scale(6))
+        children.setSpacing(self.scaling.scale(11))
+        layout.addWidget(section)
+        self.section_headers[header] = section
+
+        def expand(opened):
+            section.setVisible(opened)
+            header.setText(("▾  " if opened else "▸  ") + text)
+            self.current_index = self.menu_items.index(header)
+            self.update_focus()
+            header.setFocus(Qt.FocusReason.OtherFocusReason)
+            self._ensure_visible()
+
+        header.toggled.connect(expand)
+        return children
+
+    def _toggle_website_passwords(self):
+        enabled = not self.launcher.config_data.get("save_website_passwords", False)
+        self.launcher.config_data["save_website_passwords"] = enabled
+        self.launcher.save_config()
+        browser = self.launcher.room.browser
+        if hasattr(browser, "apply_password_preference"):
+            browser.apply_password_preference()
+        self._refresh_website_passwords()
+
+    def _refresh_website_passwords(self):
+        enabled = self.launcher.config_data.get("save_website_passwords", False)
+        status = "On" if enabled else "Off"
+        self._update_btn_desc(self.website_passwords, f"{status}  ·  Save passwords in this app’s browser profile")
         
     def _create_menu_button(self, title, description, callback, icon_path=None):
         """Pulsante menu con supporto icone"""
@@ -1565,29 +1630,18 @@ class SettingsMenu(QWidget):
         QTimer.singleShot(350, self.launcher.set_background)
 
     def _open_github(self):
-        """Apre la pagina GitHub del progetto"""
-        import webbrowser
-        github_url = "https://github.com/VirdsEyeBiew/Channelroom-TV-Launcher-for-PC"
-        
-        try:
-            webbrowser.open(github_url)
-            
-        except Exception as e:
-            print(f"❌ Error opening browser: {e}")
-            QMessageBox.warning(
-                self,
-                "Cannot Open Browser",
-                f"Please visit manually:\n{github_url}"
-            )    
+        room = self.launcher.room
+        self.close_menu()
+        room.navigate("https://github.com/VirdsEyeBiew/Channelroom-TV-Launcher-for-PC")
         
     
     def _handle_open_update(self):
         """Apre la release page dell'aggiornamento disponibile nel browser"""
-        from PyQt6.QtCore import QUrl
-        from PyQt6.QtGui import QDesktopServices
         url = getattr(self, '_update_release_url',
                       "https://github.com/VirdsEyeBiew/Channelroom-TV-Launcher-for-PC/releases/latest")
-        QDesktopServices.openUrl(QUrl(url))
+        room = self.launcher.room
+        self.close_menu()
+        room.navigate(url)
 
     def _refresh_update_button(self, launcher):
         """Mostra/aggiorna il pulsante update se il launcher ha rilevato un aggiornamento"""
@@ -1645,6 +1699,9 @@ class SettingsMenu(QWidget):
                     self.launcher.room.queue_art()
             elif key == 'show_clock':
                 self.launcher.toggle_clock_visibility(value)
+            elif key == "gamepad_cursor_snap" and getattr(self.launcher, "room", None):
+                manager = self.launcher.joystick_manager
+                self.launcher.room.sync_browser_cursor(manager.hidden_pointer_at is not None)
 
             elif key == 'sound_effects':
                 self.launcher.sound_manager.set_enabled(value)
@@ -1722,7 +1779,6 @@ class SettingsMenu(QWidget):
                     'sound_effects': self.launcher.config_data.get('sound_effects', True),
                     'fullscreen': self.launcher.config_data.get('fullscreen', True),
                     'gamepad_cursor_snap': self.launcher.config_data.get('gamepad_cursor_snap',False),
-                    'desktop_gamepad': self.launcher.config_data.get('desktop_gamepad', False),
                     'tile_glow': self.launcher.config_data.get('tile_glow', True),
                     'show_weather': self.launcher.config_data.get('show_weather', True),
                     'key_mappings': key_mappings_data,
@@ -1876,7 +1932,6 @@ class SettingsMenu(QWidget):
                     'sound_effects': imported_config.get('sound_effects', True),
                     'fullscreen': imported_config.get('fullscreen', True),
                     'gamepad_cursor_snap': imported_config.get('gamepad_cursor_snap',False),
-                    'desktop_gamepad': imported_config.get('desktop_gamepad', False),
                     'tile_glow': imported_config.get('tile_glow', True),
                     'show_weather': imported_config.get('show_weather', False),
                     'weather_city': imported_config.get('weather_city', 'Milan'),
@@ -2245,15 +2300,22 @@ class SettingsMenu(QWidget):
             QMessageBox.warning(self, "Windows startup", str(exc))
 
     def _handle_controller_layout(self):
+        self.open_controller_layout()
+
+    def open_controller_layout(self, owner=None):
         from .controller_layout import ControllerLayoutDialog
-        self.close_menu()
-        dialog = ControllerLayoutDialog(self.launcher)
+        launcher = self.launcher if owner is None else owner.parentWidget()
+        reopen_settings = owner is None and self.is_open
+        if reopen_settings:
+            self.close_menu()
+        dialog = ControllerLayoutDialog(launcher, owner)
         self._controller_layout_dialog = dialog
         def finish():
             dialog.deleteLater()
             self._controller_layout_dialog = None
-            self.open_menu(self.launcher)
-            self.setFocus()
+            if reopen_settings:
+                self.open_menu(launcher)
+                self.setFocus()
         dialog.finished.connect(finish)
         dialog.open()
 
@@ -2401,7 +2463,6 @@ class SettingsMenu(QWidget):
         
         if hasattr(self, "startup_toggle"):
             self.startup_toggle.checkbox.setChecked(starts_at_sign_in())
-        self.desktop_toggle.checkbox.setChecked(config.get("desktop_gamepad",False))
         self.snap_toggle.checkbox.setChecked(config.get("gamepad_cursor_snap",False))
         self.cover_toggle.checkbox.setChecked(config.get("auto_download", True))
         if hasattr(self, 'sound_toggle') and hasattr(self.sound_toggle, 'checkbox'):
@@ -2447,6 +2508,7 @@ class SettingsMenu(QWidget):
             self.apps_count_label.setText(f"Library tiles: {len(launcher.room.apps.keys() - launcher.room.removed)}" if hasattr(launcher,"room") else "Library tiles")
         self._refresh_update_button(launcher)
         self._refresh_parental_control_btn()
+        self._refresh_website_passwords()
         
         parent_rect = launcher.geometry()
         parent_width = parent_rect.width()
@@ -2478,9 +2540,6 @@ class SettingsMenu(QWidget):
                     if not self.rect().contains(self.mapFromGlobal(event.globalPosition().toPoint())):
                         self.close_menu()
                         return True
-            elif event.type() == QEvent.Type.ApplicationStateChange:
-                if QApplication.applicationState() != Qt.ApplicationState.ApplicationActive:
-                    self.close_menu()
         return super().eventFilter(watched, event)
 
     def show_update_status(self, message, available=False):
@@ -2737,6 +2796,8 @@ class SettingsMenu(QWidget):
             self.navigate_up()
         elif key == Qt.Key.Key_Down:
             self.navigate_down()
+        elif current_item in self.section_headers and key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            current_item.setChecked(key == Qt.Key.Key_Right)
         elif key == Qt.Key.Key_Left and current_item is not None and hasattr(current_item, '_on_left_press'):
             current_item._on_left_press()
         elif key == Qt.Key.Key_Right and current_item is not None and hasattr(current_item, '_on_right_press'):

@@ -1,7 +1,7 @@
 from math import cos
 from time import monotonic
 from PyQt6.QtCore import Qt, QRect, QRectF, QTimer
-from PyQt6.QtGui import QColor,QFont,QFontMetrics,QLinearGradient,QPainter,QPainterPath,QPen
+from PyQt6.QtGui import QColor,QCursor,QFont,QFontMetrics,QLinearGradient,QPainter,QPainterPath,QPen
 from PyQt6.QtWidgets import QStyledItemDelegate,QStyle
 
 
@@ -22,8 +22,14 @@ class GridCard(QStyledItemDelegate):
 
     def repaint_selection(self):
         view = self.parent()
-        if view.isVisible() and self.room.active is view:
-            view.viewport().update(view.visualRect(view.currentIndex()))
+        if not view.isVisible():
+            return
+        viewport = view.viewport()
+        hovered = view.indexAt(viewport.mapFromGlobal(QCursor.pos()))
+        if hovered.isValid():
+            viewport.update(view.visualRect(hovered))
+        if self.room.active is view and view.currentIndex().isValid():
+            viewport.update(view.visualRect(view.currentIndex()))
 
     @staticmethod
     def star_rect(rect):
@@ -59,15 +65,18 @@ class GridCard(QStyledItemDelegate):
         text=QFontMetrics(font).elidedText(name,Qt.TextElideMode.ElideRight,int(box.width()-32))
         painter.drawText(box.adjusted(17,8,-15,-13),Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignBottom,text)
         painter.restore()
-        if option.state & QStyle.StateFlag.State_MouseOver:
-            painter.fillPath(path, QColor(145, 177, 255, 50))
-        if self.timer.isActive() and self.parent().hasFocus() and index == self.parent().currentIndex():
+        view = self.parent()
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        selected = self.room.active is view and index == view.currentIndex()
+        if hovered:
+            painter.fillPath(path, QColor(220, 230, 242, 28))
+        if self.timer.isActive() and (hovered or selected):
             pulse = (1 + cos(monotonic()*3.4)) / 2
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            for width, alpha in ((14,30),(9,60),(5,150)):
+            for width, alpha in ((15,55),(10,115),(5,225)):
                 painter.setPen(QPen(QColor(129,192,255,round(alpha*(0.55+0.45*pulse))),width))
                 painter.drawRoundedRect(box,14,14)
-        if self.parent().hasFocus() and index == self.parent().currentIndex():
+        if view.hasFocus() and selected:
             painter.setPen(QPen(QColor("#f4f7ff"),3));painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(box.adjusted(-2,-2,2,2),16,16)
         if getattr(self.room, "move_source", None):

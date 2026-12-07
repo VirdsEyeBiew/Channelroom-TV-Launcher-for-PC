@@ -1,7 +1,10 @@
 import io
 import json
+import re
+from time import monotonic
+from unicodedata import normalize
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import requests
 from PIL import Image
@@ -13,6 +16,8 @@ from PyQt6.QtWidgets import (QFileDialog, QLineEdit, QComboBox, QScrollArea, QMe
 
 from .control_theme import MENU, PRIMARY
 from .site_art import Metadata, Signals, cache_path, fetch
+from .provider_backup import search_title
+from .profile_backup import preserve_damaged_file
 
 
 # Read the rendered title page, including metadata inserted by single-page sites.
@@ -37,34 +42,91 @@ class PosterMetadata(Metadata):
                 self.images.setdefault("poster", source)
 
 
+def catalog_poster(title, address):
+    """Find an unambiguous film or series page with portrait artwork."""
+    term = search_title(title)
+    if len(term) < 2 or term.isdecimal():
+        return ""
+    year = re.search(r"\(((?:19|20)\d{2})\)", title)
+    kind = re.search(r"/(movie|tv|show|series)/", urlsplit(address).path, re.I)
+    expected = "film" if kind and kind[1].lower() == "movie" else "series" if kind else ""
+    if not expected and re.search(r"\b(?:season|episode|s\d+e\d+)\b", title, re.I):
+        expected = "series"
+    query = f"{term} {year[1] if year else ''} {expected}".strip()
+    data, _ = fetch("https://en.wikipedia.org/w/api.php?" + urlencode({
+        "action": "query", "generator": "search", "gsrsearch": query,
+        "gsrlimit": 12, "gsrnamespace": 0, "prop": "pageimages|pageterms",
+        "wbptterms": "description", "piprop": "thumbnail", "pilicense": "any",
+        "pithumbsize": 320, "pilimit": 12, "format": "json", "formatversion": 2,
+    }), 256 * 1024)
+    comparable = lambda text: re.sub(r"[\W_]+", "", normalize("NFKC", text).casefold())
+    matches = []
+    for page in json.loads(data).get("query", {}).get("pages", []):
+        description = " ".join(page.get("terms", {}).get("description", []))
+        label = str(page.get("title") or "")
+        base = re.sub(r"\s+\([^)]*\)$", "", label)
+        medium = re.search(r"\b(film|(?:television|TV|web|drama)\s+(?:drama|series|show))\b", label + " " + description, re.I)
+        if comparable(base) != comparable(term) or not medium:
+            continue
+        if expected and (medium[1].lower() == "film") != (expected == "film"):
+            continue
+        years = re.findall(r"\b(?:19|20)\d{2}\b", label + " " + description)
+        if year and year[1] not in years:
+            continue
+        matches.append(page)
+    if len(matches) != 1:
+        return ""
+    thumbnail = matches[0].get("thumbnail") or {}
+    width, height = thumbnail.get("width"), thumbnail.get("height")
+    if not isinstance(width, int) or not isinstance(height, int) or width > height:
+        return ""
+    url = urljoin("https://en.wikipedia.org/", thumbnail.get("source") or "")
+    return url if urlsplit(url).hostname in ("upload.wikimedia.org", "thumb.wikimedia.org") else ""
+
+
 class Poster(QRunnable):
-    def __init__(self, url, image, dest):
+    def __init__(self, url, image, dest, title=""):
         super().__init__()
         self.url, self.image, self.dest = url, image, dest
+        self.title = title
         self.signals = Signals()
 
     def run(self):
         try:
             image = self.image
             if not image:
-                html, base = fetch(self.url, 1024*1024)
-                metadata = PosterMetadata()
-                metadata.feed(html.decode("utf-8", "replace"))
-                candidate = metadata.images.get("poster") or metadata.images.get("og:image") or metadata.images.get("twitter:image")
-                if not candidate:
-                    return
-                image = urljoin(base, candidate)
-            data, _ = fetch(image, 8*1024*1024)
-            with Image.open(io.BytesIO(data)) as picture:
-                if picture.width*picture.height <= 20000000:
-                    picture.thumbnail((480,480))
-                    temp = self.dest.with_suffix(".tmp")
-                    picture.convert("RGB").save(temp,"JPEG",quality=88)
-                    temp.replace(self.dest)
+                try:
+                    html, base = fetch(self.url, 1024*1024)
+                    metadata = PosterMetadata()
+                    metadata.feed(html.decode("utf-8", "replace"))
+                    candidate = metadata.images.get("poster") or metadata.images.get("og:image") or metadata.images.get("twitter:image")
+                    if candidate:
+                        image = urljoin(base, candidate)
+                except (OSError, ValueError, requests.RequestException):
+                    pass
+            if image and self.save_image(image):
+                return
+            fallback = catalog_poster(self.title, self.url)
+            if fallback:
+                self.save_image(fallback)
         except (OSError, ValueError, requests.RequestException, Image.DecompressionBombError):
             pass
         finally:
             self.signals.done.emit(self.url,"")
+
+    def save_image(self, url):
+        try:
+            data, _ = fetch(url, 8*1024*1024)
+            with Image.open(io.BytesIO(data)) as picture:
+                if picture.width*picture.height > 20000000:
+                    return False
+                picture.thumbnail((480,480))
+                temp = self.dest.with_suffix(".tmp")
+                picture.convert("RGB").save(temp,"JPEG",quality=88)
+                temp.replace(self.dest)
+                return True
+        except (OSError, ValueError, requests.RequestException, Image.DecompressionBombError):
+            return False
 
 
 class Watchlists(QWidget):
@@ -74,15 +136,29 @@ class Watchlists(QWidget):
         self.file = room.data/"watchlists.json"
         self.covers = room.data/"list-posters"
         self.covers.mkdir(exist_ok=True)
+        self.lists_need_recovery = False
         try:
-            self.lists = json.loads(self.file.read_text(encoding="utf-8"))
-        except (OSError,ValueError):
-            self.lists = {"Watch later":{}}
+            saved = json.loads(self.file.read_text(encoding="utf-8-sig"))
+            if not isinstance(saved, dict):
+                raise ValueError("Expected a collection of named lists")
+            self.lists = {
+                name: {link: title for link, title in entries.items() if isinstance(title, str)}
+                for name, entries in saved.items() if name.strip() and isinstance(entries, dict)
+            }
+            self.lists_need_recovery = self.lists != saved
+            if self.lists_need_recovery and not self.lists:
+                self.lists = {"Watch later": {}}
+        except FileNotFoundError:
+            self.lists = {"Watch later": {}}
+        except (OSError, ValueError):
+            self.lists = {"Watch later": {}}
+            self.lists_need_recovery = True
         self.autosave_timer = QTimer(self)
         self.autosave_timer.setInterval(10 * 60 * 1000)
         self.autosave_timer.timeout.connect(self.autosave)
         self.autosave_timer.start()
         self.jobs = {}
+        self.poster_attempts = {}
         self.pending = None
         self.added_notices = {}
         layout = QVBoxLayout(self)
@@ -128,6 +204,9 @@ class Watchlists(QWidget):
         self.write_lists(self.lists)
 
     def write_lists(self, lists):
+        if self.lists_need_recovery:
+            preserve_damaged_file(self.file)
+            self.lists_need_recovery = False
         tmp = self.file.with_suffix(".tmp")
         tmp.write_text(json.dumps(lists,ensure_ascii=False),encoding="utf-8")
         tmp.replace(self.file)
@@ -192,23 +271,50 @@ class Watchlists(QWidget):
         if name:
             self.add(name,url)
 
+    @staticmethod
+    def without_timestamp(address):
+        clean = QUrl(address)
+        query = QUrlQuery(clean)
+        for key, _ in query.queryItems():
+            if key.casefold() in ("t", "timestamp", "start", "time"):
+                query.removeAllQueryItems(key)
+        clean.setQuery(query)
+        if re.match(r"^(?:t|timestamp|start|time)=", clean.fragment(), re.I):
+            clean.setFragment(None)
+        return clean
+
+    @staticmethod
+    def fallback_title(address):
+        leaf = address.fileName()
+        if leaf.isdecimal():
+            path = address.path().casefold()
+            if "/movie/" in path:
+                return "Saved movie"
+            if any(part in path for part in ("/tv/", "/show/", "/series/")):
+                return "Saved show"
+            return "Saved title"
+        return leaf or address.host()
+
     def add(self,name,url):
         from PyQt6.QtCore import QUrl
         import sys
         address = QUrl(url)
         if address.scheme() not in ("http","https") or not address.host() or address.userInfo():
             return
+        address = self.without_timestamp(address)
+        url = bytes(address.toEncoded()).decode("ascii")
         # Save the link immediately, even if a page has no metadata.
         entries = self.lists[name]
-        if url in entries:
-            del entries[url]
-            self.added_notices.pop((name, url), None)
+        previous = next((link for link in entries if self.without_timestamp(link) == address), None)
+        if previous:
+            del entries[previous]
+            self.added_notices.pop((name, previous), None)
             self.save()
             self.refresh()
             return
         known_title = next((mark.get("title") for mark in self.room.history
-                            if QUrl(mark["key"]) == address and mark.get("title")), None)
-        entries[url] = known_title or address.fileName() or address.host()
+                            if self.without_timestamp(mark["key"]) == address and mark.get("title")), None)
+        entries[url] = known_title or self.fallback_title(address)
         self.save()
         self.refresh()
         token = object()
@@ -230,15 +336,15 @@ class Watchlists(QWidget):
             self.room.notice(f"Added {title}\nto {name}", corner=True, timeout=2400)
 
     def repair_title(self, address, title):
-        current = QUrl(address)
+        current = self.without_timestamp(address)
         changed = False
         for entries in self.lists.values():
             for link, old in entries.items():
-                saved = QUrl(link)
+                saved = self.without_timestamp(link)
                 if saved == current or (saved.host() == current.host() and saved.path() == current.path()
                         and saved.host().lower() in ("flystream.net", "www.flystream.net")
                         and saved.path().startswith("/movie/")):
-                    if old in (saved.fileName(), saved.host(), link) and old != title:
+                    if old in (saved.fileName(), saved.host(), link, self.fallback_title(saved)) and old != title:
                         entries[link] = title
                         changed = True
         if changed:
@@ -249,26 +355,42 @@ class Watchlists(QWidget):
         from PyQt6.QtCore import QUrl
         if not isinstance(result,dict):
             return
-        url = bytes(QUrl(result.get("url","")).toEncoded()).decode("ascii")
+        url = bytes(self.without_timestamp(result.get("url","")).toEncoded()).decode("ascii")
         if url != self.pending:
             return
         self.pending = None
         self.room.remember_catalog(url,result.get("catalog"))
         self.room.save()
-        for entries in self.lists.values():
-            if url in entries and isinstance(result.get("title"),str) and result["title"].strip():
-                entries[url] = result["title"].strip()[:300]
+        observed_title = result.get("title")
+        if isinstance(observed_title, str) and observed_title.strip():
+            title = observed_title.strip()[:300]
+            leaf = QUrl(url).fileName()
+            if not (title == leaf and leaf.isdecimal()):
+                for entries in self.lists.values():
+                    if url in entries:
+                        entries[url] = title
         self.save()
         self.refresh()
         for (name, link), token in list(self.added_notices.items()):
             if link == url:
                 self.show_added(name, link, token)
         image = result.get("image")
-        if isinstance(image,str) and image.startswith(("https://","http://")) and url not in self.jobs:
-            job = Poster(url,image,cache_path(self.covers,url))
-            self.jobs[url] = job
-            job.signals.done.connect(self.poster_ready)
-            self.room.pool.start(job)
+        title = next((entries[url] for entries in self.lists.values() if url in entries), "")
+        self.queue_poster(url, title, image if isinstance(image,str) and image.startswith(("https://","http://")) else "")
+
+    def queue_poster(self, url, title, image=""):
+        path = cache_path(self.covers, url)
+        if path.exists() or cache_path(self.room.data/"custom-art", url).exists() or url in self.jobs:
+            return
+        now = monotonic()
+        previous_title, last = self.poster_attempts.get(url, ("", -600))
+        if not image and title == previous_title and now - last < 600:
+            return
+        self.poster_attempts[url] = (title, now)
+        job = Poster(url, image, path, title)
+        self.jobs[url] = job
+        job.signals.done.connect(self.poster_ready)
+        self.room.pool.start(job)
 
     def artwork_path(self, url):
         override = cache_path(self.room.data/"custom-art", url)
@@ -297,13 +419,8 @@ class Watchlists(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         for entries in self.lists.values():
-            for url in entries:
-                path = cache_path(self.covers, url)
-                if not path.exists() and url not in self.jobs:
-                    job = Poster(url, "", path)
-                    self.jobs[url] = job
-                    job.signals.done.connect(self.poster_ready)
-                    self.room.pool.start(job)
+            for url, title in entries.items():
+                self.queue_poster(url, title)
 
     def poster_ready(self,url,_):
         self.jobs.pop(url,None)

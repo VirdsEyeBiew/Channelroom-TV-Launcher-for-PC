@@ -90,6 +90,22 @@ def media_id(url):
     return None
 
 
+def episode_coordinates(url, title):
+    identity = media_id(url)
+    if identity and identity[0] == "tv":
+        return tuple(map(int, identity[2:]))
+    query = parse_qs(urlsplit(url).query)
+    season, episode = query.get("season", []), query.get("episode", [])
+    if len(season) == len(episode) == 1 and re.fullmatch(r"\d{1,3}", season[0]) and re.fullmatch(r"[1-9]\d{0,3}", episode[0]):
+        return int(season[0]), int(episode[0])
+    marker = EPISODE_SUFFIX.search(without_release_year(title.strip()))
+    if marker:
+        numbered = re.search(r"(?:season[\s.]*|s)(\d{1,3})[\s._•·:–—-]*(?:episode|ep|e)[\s.]*(\d{1,4})", marker[0], re.I)
+        if numbered and int(numbered[2]) > 0:
+            return int(numbered[1]), int(numbered[2])
+    return None
+
+
 def alternate(url):
     identity = media_id(url)
     if not identity:
@@ -107,8 +123,13 @@ def search_host_matches(target, current):
 
 
 SEARCH_SCRIPT = (Path(__file__).resolve().parents[1] / "assets" / "provider-search.js").read_text(encoding="utf-8")
+EPISODE_SCRIPT = (Path(__file__).resolve().parents[1] / "assets" / "provider-episode.js").read_text(encoding="utf-8")
 
 
 def fill_search_script(host, title, request, duration, restore=False):
     args = (host, title, request, duration, restore)
     return f"({SEARCH_SCRIPT.strip()})({','.join(map(json.dumps, args))})"
+
+
+def episode_link_script(title, season, episode, request):
+    return f"({EPISODE_SCRIPT.strip()})({json.dumps(title)},{season},{episode},{json.dumps(request)})"

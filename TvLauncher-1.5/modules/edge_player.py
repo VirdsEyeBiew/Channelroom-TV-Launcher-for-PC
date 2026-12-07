@@ -4,11 +4,12 @@ from ctypes import wintypes
 import json
 import tempfile
 import uuid
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtGui import QCursor, QPixmap
+from time import monotonic
 import os
 import sys
 from pathlib import Path
-from PyQt6.QtCore import Qt, QTimer, QUrl
+from PyQt6.QtCore import QPoint, Qt, QTimer, QUrl
 from PyQt6.QtWidgets import QApplication, QWidget, QVBoxLayout, QLabel
 from .built_in_guard import Guard, advertising_link
 
@@ -22,6 +23,10 @@ class EdgePlayer(QWidget):
         self.vivarium_session = False
         self.provider_pages = []
         self.native_back = False
+        self.snap_sample = None
+        self.link_intent = None
+        self.password_saving = None
+        self.working_cursor = None
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.label = QLabel("Starting Microsoft Edge WebView2…", self)
@@ -103,6 +108,8 @@ class EdgePlayer(QWidget):
             self.failed(str(exc))
 
     def failed(self,reason):
+        from .diagnostics import recent_errors
+        recent_errors.note("WebView2 initialization failed")
         if self.handle:
             self.dll.cr_view(self.handle,False)
         self.label.setText("Playback could not start.\n"+reason)
@@ -118,13 +125,18 @@ class EdgePlayer(QWidget):
                 return 1
             if self.vivarium_session and not self.is_vivarium(url):
                 return 1
-            self.room.loading = True
-            self.room.reload.setText("Stop")
+            self.snap_sample = None
+            self.link_intent = None
+            self.room.set_browser_loading(True)
+        elif event == "open-link":
+            # The page's trusted anchor event can arrive just after the WebView callback.
+            QTimer.singleShot(90, lambda: self.open_user_link(text))
         elif event == "preview":
             if (text, self.room.last_page) == self.preview_request:
                 self.room.store_preview(QPixmap(text))
         elif event == "ready":
             self.room.ready = True
+            self.apply_password_preference()
             self.hit_check.start()
             self.label.hide()
             self.room.protection.setText("AdGuard")
@@ -132,6 +144,8 @@ class EdgePlayer(QWidget):
             QTimer.singleShot(0,self.start_pending)
         elif event == "error":
             self.failed(f"{text} (0x{value & 0xffffffff:08X})")
+        elif event == "password-saving":
+            self.password_saving = None if value < 0 else bool(value)
         elif event == "source":
             url = QUrl(text)
             if self.is_vivarium(url):
@@ -149,12 +163,15 @@ class EdgePlayer(QWidget):
         elif event == "complete":
             if not value:
                 self.room.remember_web_page(self.room.last_page)
+                QTimer.singleShot(0, self.send_resume_settings)
                 QTimer.singleShot(0,self.room.fill_provider_search)
-            if value and text:
+            if value:
                 self.room.web_restoring = False
+            if value == 1 and text:
+                from .diagnostics import recent_errors
+                recent_errors.note("Website navigation failed")
                 QTimer.singleShot(0,lambda:self.room.provider_failed(text) if not self.disposed else None)
-            self.room.loading = False
-            self.room.reload.setText("Reload")
+            self.room.set_browser_loading(False)
         elif event == "escape":
             if self.room.playback_active():
                 QTimer.singleShot(0,self.room.playback_back)
@@ -170,11 +187,29 @@ class EdgePlayer(QWidget):
                 if isinstance(message,dict) and "providerRequest" in message:
                     self.room.provider_title_ready(message["providerRequest"],message.get("page"))
                 elif isinstance(message, dict) and "channelroomProviderSearch" in message:
-                    self.room.provider_search_finished(message["channelroomProviderSearch"], message.get("state"))
+                    self.room.provider_search_finished(message["channelroomProviderSearch"], message.get("state"), message.get("point"))
+                elif isinstance(message, dict) and "channelroomEpisodeMatch" in message:
+                    self.room.offer_provider_episode(message["channelroomEpisodeMatch"], message.get("page"), message.get("link"))
                 elif isinstance(message,dict) and "channelroomList" in message:
                     self.room.watchlists.metadata(message["channelroomList"])
-                elif isinstance(message,dict) and message.get("channelroomInitialize") == self.room.last_page:
-                    self.command(8,self.room.resume_message())
+                elif isinstance(message, dict) and "channelroomInitialize" in message:
+                    if message["channelroomInitialize"] == self.room.last_page:
+                        self.command(8,self.room.resume_message())
+                    self.refresh_pointer_style()
+                elif isinstance(message, dict) and message.get("channelroomPointerReady") is True:
+                    self.refresh_pointer_style()
+                elif isinstance(message, dict) and message.get("channelroomPhysicalTyping") is True:
+                    if self.isVisible() and not QApplication.activeModalWidget():
+                        self.room.physical_typing()
+                elif isinstance(message, dict) and message.get("channelroomPageClick") is True:
+                    menu = self.room.launcher.settings_menu
+                    if (menu.is_open and self.isVisible() and not QApplication.activeModalWidget()
+                            and self.rect().contains(self.mapFromGlobal(QCursor.pos()))):
+                        QTimer.singleShot(0, menu.close_menu)
+                elif isinstance(message, dict) and isinstance(message.get("channelroomLinkIntent"), str):
+                    self.link_intent = (QUrl(message["channelroomLinkIntent"]), monotonic())
+                elif isinstance(message, dict) and "channelroomWebSnap" in message:
+                    self.save_snap_sample(message["channelroomWebSnap"])
                 elif isinstance(message, dict) and "channelroomProgress" in message:
                     self.room.record_progress(message["channelroomProgress"])
                 elif isinstance(message, dict) and message.get("channelroomCaptionsUnavailable") == self.room.last_page:
@@ -182,8 +217,9 @@ class EdgePlayer(QWidget):
                 elif isinstance(message, dict) and message.get("channelroomCaptionsManual") == self.room.last_page:
                     self.room.notice("Choose a track in the open subtitles menu", top=True, timeout=2400)
                 elif isinstance(message, dict) and message.get("channelroomSearchField") is True:
-                    if not self.room.pending_provider_search:
-                        self.room.remember_web_search(message.get("searchAddress"), message.get("searchQuery"))
+                    if self.room.provider_search_running():
+                        return 0
+                    self.room.remember_web_search(message.get("searchAddress"), message.get("searchQuery"))
                     if self.isVisible() and not self.room.launcher.settings_menu.is_open:
                         if not QApplication.activeModalWidget():
                             self.room.launcher.joystick_manager.open_keyboard(self.room, self, preserve_focus=True)
@@ -198,17 +234,107 @@ class EdgePlayer(QWidget):
                         self.sync_view()
                 elif isinstance(message, dict) and message.get("channelroomExpandPlayer") is True:
                     if self.isVisible() and not QApplication.activeModalWidget():
-                        QTimer.singleShot(0, lambda: self.room.player_fullscreen(True) if self.isVisible() else None)
+                        QTimer.singleShot(0, self.expand_player)
                 elif isinstance(message, dict) and message.get("channelroomExitPlayer") is True:
                     QTimer.singleShot(0, self.room.exit_playback_fullscreen)
             except ValueError:
                 pass
         return 0
 
+    def expand_player(self):
+        if not self.disposed and self.isVisible() and monotonic() >= self.room.player_expand_blocked_until:
+            self.room.player_fullscreen(True)
+            self.restore_player_focus()
+
+    def refresh_pointer_style(self):
+        if self.isVisible():
+            self.room.sync_browser_cursor(self.room.launcher.joystick_manager.hidden_pointer_at is not None)
+
+    def send_resume_settings(self):
+        if not self.disposed and self.isVisible():
+            self.command(8, self.room.resume_message())
+
+    def show_working_cursor(self):
+        if (not self.isVisible() or not self.rect().contains(self.mapFromGlobal(QCursor.pos()))
+                or self.room.launcher.joystick_manager.hidden_pointer_at is not None):
+            return
+        user = ct.windll.user32
+        user.GetForegroundWindow.restype = wintypes.HWND
+        user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user.GetAncestor.restype = wintypes.HWND
+        foreground = user.GetForegroundWindow()
+        if not foreground or user.GetAncestor(foreground, 3) != int(self.room.launcher.winId()):
+            return
+        point = wintypes.POINT()
+        if not user.GetCursorPos(ct.byref(point)):
+            return
+        user.WindowFromPoint.argtypes = [wintypes.POINT]
+        user.WindowFromPoint.restype = wintypes.HWND
+        user.IsChild.argtypes = [wintypes.HWND, wintypes.HWND]
+        hit = user.WindowFromPoint(point)
+        parent = int(self.winId())
+        if hit != parent and not user.IsChild(parent, hit):
+            return
+        if self.working_cursor is None:
+            user.LoadCursorFromFileW.argtypes = [wintypes.LPCWSTR]
+            user.LoadCursorFromFileW.restype = wintypes.HANDLE
+            self.working_cursor = user.LoadCursorFromFileW(str(self.room.assets / "cursors" / "azure-working.ani")) or 0
+        if self.working_cursor:
+            user.SetCursor.argtypes = [wintypes.HANDLE]
+            user.SetCursor.restype = wintypes.HANDLE
+            user.SetCursor(self.working_cursor)
+
+    def release_working_cursor(self):
+        if not self.working_cursor:
+            return
+        user = ct.windll.user32
+        user.GetCursor.restype = wintypes.HANDLE
+        if (QApplication.applicationState() == Qt.ApplicationState.ApplicationActive
+                and user.GetCursor() == self.working_cursor):
+            user.LoadCursorW.argtypes = [wintypes.HINSTANCE, ct.c_void_p]
+            user.LoadCursorW.restype = wintypes.HANDLE
+            user.SetCursor(user.LoadCursorW(None, 32512))
+
+    def open_user_link(self, address):
+        if self.disposed or not self.isVisible() or not self.link_intent:
+            return
+        intended, when = self.link_intent
+        url = QUrl(address)
+        if (monotonic() - when <= 0.9 and url == intended and url.scheme() in ("http", "https")
+                and url.host() and not url.userInfo() and not advertising_link(url)
+                and not self.guard.blocked(url.host()) and (not self.vivarium_session or self.is_vivarium(url))):
+            self.link_intent = None
+            self.room.navigate(address, from_list=self.room.list_playback)
+
+    def save_snap_sample(self, sample):
+        manager = self.room.launcher.joystick_manager
+        if not self.isVisible() or manager.input_device != "pad" or not self.room.launcher.config_data.get("gamepad_cursor_snap", False):
+            return
+        self.snap_sample = None
+        if not isinstance(sample, list) or len(sample) != 3:
+            return
+        x, y, scale = sample
+        if not (all(type(v) in (int, float) for v in sample) and abs(x) <= 48 and abs(y) <= 48 and 0.5 <= scale <= 5):
+            return
+        point = QCursor.pos()
+        if self.rect().contains(self.mapFromGlobal(point)):
+            ratio = scale / self.devicePixelRatioF()
+            self.snap_sample = (point, point + QPoint(round(x * ratio), round(y * ratio)), monotonic())
+
+    def snap_target(self, point, radius):
+        if self.snap_sample:
+            origin, target, timestamp = self.snap_sample
+            delta = target - point
+            if (monotonic() - timestamp <= .23 and (origin - point).manhattanLength() <= 10
+                    and delta.x() ** 2 + delta.y() ** 2 <= min(radius, 42) ** 2
+                    and self.rect().contains(self.mapFromGlobal(target))):
+                return target
+        return None
+
     def update_keyboard_prefix(self, prefix):
         panel = self.room.launcher.joystick_manager.keyboard_panel
-        if panel and panel.isVisible() and panel.target is self and isinstance(prefix, str):
-            panel.native_prefix = prefix[-80:]
+        if panel and panel.isVisible() and panel.target is self:
+            panel.native_prefix = prefix[-80:] if isinstance(prefix, str) else None
             panel.refresh_suggestions()
 
     def start_pending(self):
@@ -276,6 +402,8 @@ class EdgePlayer(QWidget):
         self.sync_view()
 
     def hideEvent(self,event):
+        self.release_working_cursor()
+        self.command(9, "window.channelroomCloseFloatingVideo?.()")
         self.bounds_timer.stop()
         if self.handle:
             self.dll.cr_view(self.handle,False)
@@ -284,6 +412,9 @@ class EdgePlayer(QWidget):
     def command(self,number,url=None):
         if self.handle:
             self.dll.cr_command(self.handle,number,url)
+
+    def apply_password_preference(self):
+        self.command(12, "on" if self.room.launcher.config_data.get("save_website_passwords", False) else "off")
 
     @staticmethod
     def is_vivarium(url):
@@ -298,7 +429,8 @@ class EdgePlayer(QWidget):
         self.vivarium_session = protected
         self.command(0, url.toString())
         self.restore_player_focus()
-    def stop(self):self.command(1)
+    def stop(self):
+        self.command(1)
     def back(self):
         if self.vivarium_session and len(self.provider_pages) == 1 and QUrl(self.provider_pages[0]).path().strip("/") == "":
             self.room.home()
@@ -320,6 +452,11 @@ class EdgePlayer(QWidget):
     def reload(self):self.command(4)
 
     def dispose(self):
+        self.release_working_cursor()
+        if self.working_cursor:
+            ct.windll.user32.DestroyCursor.argtypes = [wintypes.HANDLE]
+            ct.windll.user32.DestroyCursor(self.working_cursor)
+            self.working_cursor = 0
         self.bounds_timer.stop()
         self.hit_check.stop()
         self.disposed=True

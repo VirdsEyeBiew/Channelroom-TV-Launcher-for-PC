@@ -98,7 +98,8 @@ class WeatherFetcher(QThread):
             params = {
                 'latitude': self.latitude,
                 'longitude': self.longitude,
-                'current_weather': 'true',
+                'current': 'temperature_2m,apparent_temperature,relative_humidity_2m,weather_code',
+                'temperature_unit': 'celsius',
                 'windspeed_unit': 'kmh',
                 'timezone': 'auto'
             }
@@ -172,10 +173,12 @@ class WeatherFetcher(QThread):
     
     def _parse_open_meteo(self, data):
         """Converte dati Open-Meteo in formato standardizzato"""
-        current = data['current_weather']
+        current = data.get('current') or data['current_weather']
         
        
-        temp_celsius = current['temperature']
+        temp_celsius = current.get('temperature_2m', current.get('temperature'))
+        if not isinstance(temp_celsius, (float, int)):
+            raise ValueError("Invalid current temperature")
         
         # Mappa codici meteo Open-Meteo a condizioni leggibili
         weather_codes = {
@@ -205,15 +208,17 @@ class WeatherFetcher(QThread):
             99: ('Thunderstorm with hail', '11d'),
         }
         
-        code = current.get('weathercode', 0)
+        code = current.get('weather_code', current.get('weathercode'))
         condition, icon_code = weather_codes.get(code, ('Unknown', '01d'))
         
         return {
             'temp_celsius': temp_celsius,  # Salva temperatura in Celsius
             'condition': condition,
             'icon': icon_code,
-            'humidity': 0,
-            'feels_like_celsius': temp_celsius
+            'humidity': current.get('relative_humidity_2m'),
+            'feels_like_celsius': current.get('apparent_temperature', temp_celsius),
+            'observed_at': current.get('time'),
+            'source': 'Open-Meteo'
         }
     
     def _parse_wttr(self, data):
@@ -236,7 +241,9 @@ class WeatherFetcher(QThread):
             'condition': current['weatherDesc'][0]['value'],
             'icon': icon_code,
             'humidity': int(current.get('humidity', 0)),
-            'feels_like_celsius': float(current['FeelsLikeC'])
+            'feels_like_celsius': float(current['FeelsLikeC']),
+            'observed_at': current.get('localObsDateTime'),
+            'source': 'wttr.in',
         }
     
     def _weather_desc_to_icon(self, description):
@@ -285,7 +292,7 @@ class WeatherWidget(QWidget):
         # Timer per aggiornamento automatico (ogni 30 minuti)
         self.update_timer = QTimer()
         self.update_timer.timeout.connect(self.fetch_weather)
-        self.update_timer.setInterval(30 * 60 * 1000)  # 30 minuti
+        self.update_timer.setInterval(10 * 60 * 1000)
         
         # Timer per fetch ritardato (può essere fermato)
         self.delayed_fetch_timer = QTimer()
@@ -343,9 +350,6 @@ class WeatherWidget(QWidget):
                 self.update_timer.stop()
             if self.delayed_fetch_timer.isActive():
                 self.delayed_fetch_timer.stop()
-            if self.fetcher and self.fetcher.isRunning():
-                self.fetcher.quit()
-                self.fetcher.wait(1000)
             self._fade_anim.stop()
             self._opacity_effect.setOpacity(0.0)
             super().setVisible(False)
@@ -442,9 +446,14 @@ class WeatherWidget(QWidget):
     
     def set_location(self, city, country_code="", region=""):
         """Imposta la località per le previsioni"""
-        self.city = city.strip()
-        self.region = region.strip()
-        self.country_code = country_code.strip()
+        location = (city.strip(), country_code.strip().upper(), region.strip())
+        if location == (self.city, self.country_code, self.region):
+            return
+        self.city, self.country_code, self.region = location
+        self.current_weather.clear()
+        self.temp_label.setText("--°")
+        self.condition_label.setText("Updating…")
+        self.setToolTip("")
         
         # Aggiorna la label della città
         if hasattr(self, 'city_label'):
@@ -456,8 +465,8 @@ class WeatherWidget(QWidget):
         
         if self.city:
             
-            if self._user_visible and not self.delayed_fetch_timer.isActive():
-                self.delayed_fetch_timer.start(2000)
+            if self._user_visible:
+                self.delayed_fetch_timer.start(150)
             
             # Avvia il timer di aggiornamento solo se visibile
             if self._user_visible and not self.update_timer.isActive():
@@ -524,7 +533,7 @@ class WeatherWidget(QWidget):
             print("⚠️ Weather: requests library not available")
             return
             
-        if not self.city:
+        if not self.city or not self._user_visible:
             print("⚠️ Weather: city not set")
             return
         
@@ -533,6 +542,8 @@ class WeatherWidget(QWidget):
             return
         
         # Crea e avvia il thread di fetch
+        if self.fetcher:
+            self.fetcher.deleteLater()
         self.fetcher = WeatherFetcher(
             self.city, 
             self.country_code, 
@@ -542,16 +553,25 @@ class WeatherWidget(QWidget):
         )
         self.fetcher.weather_received.connect(self._update_weather_data)
         self.fetcher.error_occurred.connect(self._show_error_message)
+        self.fetcher.finished.connect(self.weather_finished)
         self.fetcher.start()
+
+    def weather_finished(self):
+        if self._user_visible and not self.weather_request_matches(self.sender()):
+            self.delayed_fetch_timer.start(150)
+
+    def weather_request_matches(self, request):
+        return request is None or (request is self.fetcher and
+            (request.city, request.country_code, request.region) == (self.city, self.country_code, self.region))
     
     def _show_error_message(self, error_msg):
         """Mostra un messaggio di errore"""
-        print(f"❌ Weather: {error_msg}")
-        self._show_error()
+        if self._user_visible and self.weather_request_matches(self.sender()):
+            print(f"❌ Weather: {error_msg}")
+            self._show_error()
     
     def _update_weather_data(self, data):
-        if self.fetcher and (self.fetcher.city,self.fetcher.country_code,self.fetcher.region) != (self.city,self.country_code,self.region):
-            self.delayed_fetch_timer.start(100)
+        if not self._user_visible or not self.weather_request_matches(self.sender()):
             return
         """Aggiorna i dati meteo dal JSON dell'API"""
         try:
@@ -589,6 +609,9 @@ class WeatherWidget(QWidget):
             # Aggiorna UI
             self.temp_label.setText(f"{temp}{unit_symbol}")
             self.condition_label.setText(condition)
+            location = ", ".join(part for part in (self.city, self.region, self.country_code) if part)
+            observed = (data.get("observed_at") or "").replace("T", " ")
+            self.setToolTip("\n".join(filter(None, (location, observed, data.get("source")))))
             
             # Imposta l'emoji in base al codice icona
             emoji = self._get_weather_emoji(icon_code)

@@ -64,3 +64,8 @@ Installation:
 
 Downloaded from Cursors-4U.com
 https://www.cursors-4u.com
+
+Channelroom uses the pointer and the 32px Working in Background animation
+from https://www.cursors-4u.com/cursor/azure-aura-cursor-set.
+The original working animation is included for Windows, with 24 sampled
+PNG frames for the app interface and web content.

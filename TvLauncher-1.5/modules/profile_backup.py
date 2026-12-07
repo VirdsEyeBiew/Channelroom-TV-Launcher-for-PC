@@ -2,14 +2,21 @@
 import configparser
 import json
 import re
+import shutil
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 from zipfile import ZipFile, ZIP_DEFLATED, BadZipFile
 
 FILES = ("grid.json", "watchlists.json", "channelroom.ini", "launcher_apps.json",
          "controller-layout.json", "key_mappings.json")
 MARKER = "Channelroom profile 1"
 PENDING = "restore-on-start.zip"
+
+
+def preserve_damaged_file(path):
+    if path.is_file():
+        shutil.copyfile(path, path.with_name(f"{path.stem}.recovery-{uuid4().hex}.json"))
 
 
 def artwork(name):

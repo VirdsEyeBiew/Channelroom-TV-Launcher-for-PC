@@ -7,22 +7,30 @@ import re
 from hashlib import sha256
 import sys
 from datetime import datetime
+from time import monotonic
 from pathlib import Path
 
 from .channelroom_release import ReleaseCheck, preferences, TUNING, complete_config
 from .smooth_scroll import SmoothScroll
 from .control_theme import SLIDERS
 from PyQt6.QtCore import QVariantAnimation, QEasingCurve, QObject, QPoint, Qt, QSize, QElapsedTimer, QTimer, QThreadPool, QUrl, QUrlQuery, pyqtSignal
-from PyQt6.QtGui import QImage, QLinearGradient, QFont, QFontDatabase, QPainter,QPixmap,QColor,QCursor,QIcon, QShortcut, QKeySequence
+from PyQt6.QtGui import QImage, QLinearGradient, QFont, QFontDatabase, QPainter,QPixmap,QColor,QCursor,QIcon, QShortcut, QKeySequence, QKeyEvent
 from PyQt6.QtWidgets import (QWidget,QGridLayout,QVBoxLayout,QHBoxLayout,QStackedWidget,QLabel,QPushButton,
                              QLineEdit,QListWidget,QListWidgetItem,QListView,QAbstractItemView,QComboBox,QSlider,QInputDialog,QMessageBox,QMenu,QApplication,QProgressBar,QFrame,QScrollArea,QGraphicsDropShadowEffect)
 from .control_theme import CONTROLS, MENU
 from . import streaming, provider_backup
 from .grid_card import GridCard
+from .profile_backup import preserve_damaged_file
 from .site_art import Artwork, cache_path
 
 STAR_PREFIX = {2: "🌟  ", 1: "⭐  "}
 ROLE = Qt.ItemDataRole.UserRole
+
+
+def shelf_value(value, default, minimum, maximum):
+    return max(minimum, min(maximum, value)) if type(value) is int else default
+
+
 STYLE = """
 QWidget#room {background:transparent;color:white;}
 QLabel {color:#eef0f6;}
@@ -93,6 +101,14 @@ def unique_history(entries):
             result.append(mark)
         seen.update(keys)
     return result
+
+
+def valid_progress(mark):
+    return (isinstance(mark, dict) and isinstance(mark.get("key"), str) and bool(mark["key"])
+            and isinstance(mark.get("title", ""), str)
+            and all(type(mark.get(field)) in (int, float) and 0 <= mark[field] < float("inf")
+                    for field in ("position", "duration"))
+            and mark["duration"] > 0)
 
 
 def movie_preview(address, duration):
@@ -203,6 +219,10 @@ class LibraryScreensaver(QObject):
         if kind in (event.Type.KeyPress,event.Type.ShortcutOverride) and (event.spontaneous() or getattr(event,"nativeScanCode",lambda:0)()):
             manager = self.room.launcher.joystick_manager
             manager.input_device = "keyboard"
+            if kind == event.Type.KeyPress and event.text().isprintable() and not (
+                    event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)):
+                if self.room.physical_typing(obj, event):
+                    return True
         if kind in (event.Type.KeyPress,event.Type.MouseMove,event.Type.MouseButtonPress,
                     event.Type.Wheel,event.Type.TouchBegin):
             if self.room.stack.currentWidget() is self.screen:
@@ -221,8 +241,8 @@ class LibraryPage(QWidget):
         manager = launcher.background_manager
         self.hover_frame = QPixmap()
         self.pending_hover = QPixmap()
-        self._hover_mix = QPixmap()
         self.hover_opacity = 0.0
+        self.last_hover_paint = 0.0
         self.fade = QVariantAnimation(self)
         self.fade.setEasingCurve(QEasingCurve.Type.InOutSine)
         self.fade.valueChanged.connect(self.set_hover_opacity)
@@ -242,7 +262,10 @@ class LibraryPage(QWidget):
 
     def set_hover_opacity(self, value):
         self.hover_opacity = value
-        self.update()
+        now = monotonic()
+        if now - self.last_hover_paint >= 1 / 30:
+            self.last_hover_paint = now
+            self.update()
 
     def animate_hover(self, target):
         self.fade.stop()
@@ -265,7 +288,7 @@ class LibraryPage(QWidget):
         if self.pending_hover.cacheKey() == image.cacheKey():
             return
         composite = self.pending_hover
-        if self.fade.state() == QVariantAnimation.State.Running:
+        if self.fade.state() != QVariantAnimation.State.Stopped:
             # Freeze the current blend when the pointer changes cards mid-fade.
             size = self.size().scaled(QSize(640, 640), Qt.AspectRatioMode.KeepAspectRatio)
             if size.isEmpty():
@@ -274,8 +297,8 @@ class LibraryPage(QWidget):
             composite.fill(Qt.GlobalColor.transparent)
             painter = QPainter(composite)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            self.draw_cover(painter, composite.rect(), self.hover_frame, 1-self.hover_opacity)
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+            previous = 1 if not self.pending_hover.isNull() else 1-self.hover_opacity
+            self.draw_cover(painter, composite.rect(), self.hover_frame, previous)
             self.draw_cover(painter, composite.rect(), self.pending_hover, self.hover_opacity)
             painter.end()
         self.fade.stop()
@@ -305,21 +328,9 @@ class LibraryPage(QWidget):
         if previewing:
             return
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        if not self.hover_frame.isNull() and not self.pending_hover.isNull():
-            if self.hover_frame.size() != self._hover_mix.size():
-                self._hover_mix = QPixmap(self.hover_frame.size())
-            layer = self._hover_mix
-            layer.fill(Qt.GlobalColor.transparent)
-            mix = QPainter(layer)
-            mix.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            self.draw_cover(mix, layer.rect(), self.hover_frame, 1-self.hover_opacity)
-            mix.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
-            self.draw_cover(mix, layer.rect(), self.pending_hover, self.hover_opacity)
-            mix.end()
-            self.draw_cover(painter, self.rect(), layer, 1)
-        else:
-            self.draw_cover(painter, self.rect(), self.hover_frame, 1-self.hover_opacity)
-            self.draw_cover(painter, self.rect(), self.pending_hover, self.hover_opacity)
+        previous = 1 if not self.pending_hover.isNull() else 1-self.hover_opacity
+        self.draw_cover(painter, self.rect(), self.hover_frame, previous)
+        self.draw_cover(painter, self.rect(), self.pending_hover, self.hover_opacity)
         painter.setOpacity(1)
         shade = QLinearGradient(0,0,0,self.height())
         shade.setColorAt(0,QColor(10,14,23,64))
@@ -433,17 +444,43 @@ class Room(QWidget):
         cursor_dir = self.assets / "cursors"
         pointer = QPixmap(str(cursor_dir / "azure.png"))
         self.browser_cursor = "auto"
+        self.browser_busy_cursors = []
+        self.browser_busy_css = "* { cursor: progress !important }"
         if not pointer.isNull():
             x, y = map(int, (cursor_dir / "hotspot.txt").read_text().split())
             launcher.setCursor(QCursor(pointer, x, y))
             png = base64.b64encode((cursor_dir / "azure.png").read_bytes()).decode("ascii")
             self.browser_cursor = f"url(data:image/png;base64,{png}) {x} {y}, auto"
+        try:
+            frames = json.loads((cursor_dir / "azure-working.json").read_text(encoding="utf-8"))
+            duration = sum(ms for ms, *_ in frames)
+            rules, elapsed = [], 0
+            for ms, x, y, image in frames:
+                rules.append(f"{100 * elapsed / duration:.3f}% {{ cursor: url(data:image/png;base64,{image}) {x} {y}, progress }}")
+                cursor = QPixmap()
+                if cursor.loadFromData(base64.b64decode(image)):
+                    self.browser_busy_cursors.append((ms, QCursor(cursor, x, y)))
+                elapsed += ms
+            self.browser_busy_css = ("@keyframes crWorkingCursor {" + "".join(rules)
+                + f"}} :root {{ animation: crWorkingCursor {duration}ms steps(1) infinite; cursor: progress }}"
+                  " :root * { cursor: inherit !important }")
+        except (OSError, ValueError, ZeroDivisionError):
+            pass
+        self.browser_busy_timer = QTimer(self)
+        self.browser_busy_timer.setSingleShot(True)
+        self.browser_busy_timer.timeout.connect(self.advance_loading_cursor)
         self.artdir=data/"site-backdrops-v2";self.artdir.mkdir(exist_ok=True)
         self.settings=data/"grid.json"
+        self.grid_needs_recovery = False
         try:
-            state=json.loads(self.settings.read_text())
-        except (OSError,ValueError):
-            state={}
+            state = json.loads(self.settings.read_text(encoding="utf-8-sig"))
+            if not isinstance(state, dict):
+                raise ValueError("Expected a Channelroom settings object")
+        except FileNotFoundError:
+            state = {}
+        except (OSError, ValueError):
+            state = {}
+            self.grid_needs_recovery = True
         self.display_frame.ratio = state.get("aspect_ratio", "Auto")
         if self.display_frame.ratio not in ASPECT_RATIOS:
             self.display_frame.ratio = "Auto"
@@ -460,29 +497,43 @@ class Room(QWidget):
             self.site_filters = {}
         self.provider_chain_title = ""
         self.provider_chain_key = ""
+        self.provider_chain_episode = None
+        self.provider_episode_hint = None
         self.browse_entry = ""
         self.recovery = None
         self.removed = set(state.get("removed", []))
         self.resume_request = None
+        self.list_playback = False
         self.last_page = state.get("last_page", "")
         self.resume_title = state.get("resume_title", "")
-        if generic_title(self.resume_title):
+        if not isinstance(self.resume_title, str) or generic_title(self.resume_title):
             self.resume_title = ""
         self.current_media_page = None
         self.pending_provider_search = None
         self.web_pages = []
+        self.web_list_playback = []
         self.web_index = -1
         self.web_restoring = False
         self.playback = state.get("playback", {})
+        if self.playback != {} and not valid_progress(self.playback):
+            self.playback = {}
+            self.grid_needs_recovery = True
         if settings_page(self.playback.get("key", "")) or movie_preview(self.playback.get("key", ""), self.playback.get("duration", 0)):
             self.playback = {}
             self.resume_title = ""
         self.history_limit, heading_pixels, updates = preferences(data)
+        self.config_history_limit = self.history_limit
+        self.history_limit = shelf_value(state.get("history_limit"), self.history_limit, 1, 15)
+        self.favorite_limit = shelf_value(state.get("favorite_limit"), 12, 1, 15)
         self.config_path = data / "channelroom.ini"
         self.load_snap_duration()
         self.setAcceptDrops(True)
         self.release_check = ReleaseCheck(self, updates)
-        self.history = unique_history(state.get("watching_history", []))[:self.history_limit]
+        saved_history = state.get("watching_history", [])
+        recovered_history = [mark for mark in saved_history if valid_progress(mark)] if isinstance(saved_history, list) else []
+        if recovered_history != saved_history:
+            self.grid_needs_recovery = True
+        self.history = unique_history(recovered_history)[:15]
         if self.playback and not self.history:
             self.history = [dict(self.playback, title=self.resume_title)]
         self.resume_frames = data / "resume-frames"
@@ -556,6 +607,7 @@ class Room(QWidget):
         self.playback_fullscreen_shortcut.setEnabled(False)
         self.window_buttons = []
         self.player_state = None
+        self.player_expand_blocked_until = 0
         self.immersive = False
         self.normal_margins = root.contentsMargins()
         launcher.installEventFilter(self)
@@ -594,6 +646,10 @@ class Room(QWidget):
         self.library_hidden = bool(state.get("library_hidden"))
         self.shelf_extra = max(-260, min(300, int(state.get("shelf_extra", 0))))
         self.shelf_drag_origin = None
+        self.shelf_fit_timer = QTimer(self)
+        self.shelf_fit_timer.setSingleShot(True)
+        self.shelf_fit_timer.setInterval(20)
+        self.shelf_fit_timer.timeout.connect(self.fit_grid)
 
         masthead.addStretch()
         gear = self.button(masthead, "", self.open_settings)
@@ -665,6 +721,7 @@ class Room(QWidget):
         manage_history = self.button(history_header, "Manage", self.manage_resume)
         manage_history.setAccessibleName("Manage Continue Watching")
         column.addLayout(history_header)
+        self.history_tile_size = self.shelf_size_slider(column, "Continue Watching", state.get("history_tile_size"))
         self.history_scroll = QScrollArea()
         SmoothScroll(self.history_scroll, horizontal=True)
         self.history_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -686,6 +743,10 @@ class Room(QWidget):
         self.backdrop_dwell.setSingleShot(True)
         self.backdrop_dwell.setInterval(self.tuning["backdrop_hover_delay_ms"])
         self.backdrop_dwell.timeout.connect(lambda: self.show_card_backdrop(self.backdrop_card) if self.backdrop_card else None)
+        self.backdrop_pointer_idle = QTimer(self)
+        self.backdrop_pointer_idle.setSingleShot(True)
+        self.backdrop_pointer_idle.setInterval(110)
+        self.backdrop_pointer_idle.timeout.connect(self.library_page.fade.resume)
         self.backdrop_leave = QTimer(self)
         self.backdrop_leave.setSingleShot(True)
         self.backdrop_leave.setInterval(self.tuning["backdrop_leave_delay_ms"])
@@ -709,6 +770,9 @@ class Room(QWidget):
         self.rows_toggle.setAccessibleName("Favorites rows")
         self.rows_toggle.setCurrentIndex(int(state.get("favorite_rows") == 2))
         favorite_header.addWidget(self.rows_toggle)
+        self.favorite_manage = self.button(favorite_header, "Manage", lambda: self.manage_shelf(True))
+        self.favorite_manage.setAccessibleName("Manage Favorites")
+        self.favorite_tile_size = self.shelf_size_slider(favorites, "Favorites", state.get("favorite_tile_size"))
         self.history_rows.currentIndexChanged.connect(self.change_favorite_rows)
         self.rows_toggle.currentIndexChanged.connect(self.change_favorite_rows)
         self.fav_label.setMinimumHeight(self.fav_label.sizeHint().height())
@@ -835,12 +899,29 @@ class Room(QWidget):
             manager.keyboard_panel.refresh()
 
     def configure_screensaver(self):
-        minutes, accepted = QInputDialog.getInt(self, "Screensaver", "Idle minutes (0 turns off, default 10)",
-                                                self.saver.minutes, 0, 240)
-        if accepted:
-            self.saver.minutes = minutes
+        from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QFormLayout, QSpinBox
+        dialog = QDialog(self.launcher)
+        dialog.setWindowTitle("Screensaver")
+        dialog.setProperty("screensaverChooser", True)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        form = QFormLayout(dialog)
+        idle = QSpinBox()
+        idle.setRange(0, 240)
+        idle.setSpecialValueText("Off")
+        idle.setSuffix(" min")
+        idle.setValue(self.saver.minutes)
+        form.addRow("Idle time", idle)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        def save():
+            self.saver.minutes = idle.value()
             self.saver.reset()
             self.save()
+        dialog.accepted.connect(save)
+        dialog.open()
+        idle.setFocus()
 
     def band(self,layout):
         frame=QFrame();frame.setStyleSheet("QFrame {background:#171c28;border-radius:12px;} QLabel {border:none;}")
@@ -954,6 +1035,8 @@ class Room(QWidget):
 
     def close_browser(self):
         self.provider_chain_title = ""
+        self.provider_chain_episode = None
+        self.provider_episode_hint = None
         self.pending_provider_search = None
         self.web_restoring = False
         self.browse_entry = ""
@@ -964,6 +1047,7 @@ class Room(QWidget):
         self.ready = False
         self.preview_timer.stop()
         panel = self.browser_panel
+        self.set_browser_loading(False)
         if self.player_state is not None:
             self.player_fullscreen(False)
         self.stack.setCurrentIndex(0)
@@ -1048,14 +1132,20 @@ class Room(QWidget):
                     and (self.player_state is not None or self.last_page and self.current_media_page == self.last_page))
 
     def playback_back(self):
+        self.player_expand_blocked_until = monotonic() + .35
         if self.exit_playback_fullscreen():
             return True
         # Back stays on the current player after it returns to its windowed view.
-        return bool(self.browser and self.browser.isVisible() and self.playback_active())
+        if self.browser and self.browser.isVisible() and self.playback_active():
+            self.browser_script("window.__channelroomSetPlaybackFullscreen?.(false)")
+            return True
+        return False
 
     def toggle_playback_fullscreen(self):
         if self.exit_playback_fullscreen():
+            self.player_expand_blocked_until = monotonic() + .35
             return
+        self.player_expand_blocked_until = 0
         if self.direct and self.direct.isVisible():
             self.player_fullscreen(True)
         elif self.browser and self.browser.isVisible():
@@ -1131,57 +1221,31 @@ class Room(QWidget):
 
     def tv_setup(self):
         from PyQt6.QtWidgets import QDialog, QDialogButtonBox
-        from .controller_layout import ControllerLayoutDialog, button_labels
+        from .controller_layout import button_labels
 
-        dialog = QDialog(self)
+        dialog = QDialog(self.launcher)
         dialog.setWindowTitle("TV setup")
+        dialog.setProperty("tvSetup", True)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.setStyleSheet(CONTROLS + "QDialog {background:#1c1f25;} QLabel {color:#f2f5fb;}")
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(12)
-        display_info = QLabel()
-        layout.addWidget(display_info)
         manager = self.launcher.joystick_manager
         pad = manager.joystick
         label = QLabel(f"Controller connected · Hold {button_labels(pad)[6]} for bindings" if pad
                        else "Connect a controller to use it with Channelroom.")
         layout.addWidget(label)
 
-        def refresh_display():
-            screen = self.launcher.screen()
-            logical = screen.size()
-            scale = screen.devicePixelRatio()
-            display_info.setText(f"{round(logical.width()*scale)} × {round(logical.height()*scale)}"
-                                 f"  ·  {round(scale*100)}% scaling  ·  {self.display_frame.ratio}")
-
-        def display():
-            self.choose_display()
-            refresh_display()
-
-        def controls():
-            editor = ControllerLayoutDialog(self.launcher)
-            menu = self.launcher.settings_menu
-            menu._controller_layout_dialog = editor
-            try:
-                editor.exec()
-            finally:
-                menu._controller_layout_dialog = None
-                editor.deleteLater()
-
-        display_button = self.button(layout, "Screen and aspect ratio", display)
-        self.button(layout, "Controller bindings", lambda: manager.toggle_controller_guide(self))
-        self.button(layout, "Customize controller", controls)
+        keybinds = self.button(layout, "Keybinds", lambda: manager.toggle_controller_guide(self))
+        self.button(layout, "Customize controller", lambda: self.launcher.settings_menu.open_controller_layout(dialog))
         if sys.platform == "win32":
             self.button(layout, "Windows On-Screen Keyboard", self.open_windows_keyboard)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        refresh_display()
-        display_button.setFocus()
-        try:
-            dialog.exec()
-        finally:
-            dialog.deleteLater()
+        dialog.open()
+        keybinds.setFocus()
 
     def open_windows_keyboard(self):
         import os
@@ -1244,8 +1308,11 @@ class Room(QWidget):
         return set().union(*(streaming.categories(app) for app in self.apps.values()))
 
     def save(self):
+        if self.grid_needs_recovery:
+            preserve_damaged_file(self.settings)
+            self.grid_needs_recovery = False
         tmp=self.settings.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dict(tile_layout="Landscape tiles",tile_categories=self.category_overrides,start_category=self.start_category,aspect_ratio=self.display_frame.ratio,provider_favorites_first=self.provider_favorites_first,keyboard_size=self.keyboard_size,catalog_links=self.catalog_links,provider_links=self.provider_links,site_filters=self.site_filters,library_hidden=self.library_hidden,shelf_extra=self.shelf_extra,skip_exit_prompt=self.skip_exit_prompt,watching_history=self.history,history_rows=self.history_rows.currentIndex()+1,favorite_rows=self.rows_toggle.currentIndex()+1,screensaver_minutes=self.saver.minutes,playback=self.playback,last_page=self.last_page,resume_title=self.resume_title,preview_key=self.preview_key,removed=sorted(self.removed),visibility=self.visibility.currentText(),order=self.order,favorites=sorted(self.favorites),custom=self.custom,opens=self.opens,sort=self.sort.currentText(),size=self.size_slider.value()), indent=2, ensure_ascii=True))
+        tmp.write_text(json.dumps(dict(tile_layout="Landscape tiles",tile_categories=self.category_overrides,start_category=self.start_category,aspect_ratio=self.display_frame.ratio,provider_favorites_first=self.provider_favorites_first,keyboard_size=self.keyboard_size,catalog_links=self.catalog_links,provider_links=self.provider_links,site_filters=self.site_filters,library_hidden=self.library_hidden,shelf_extra=self.shelf_extra,skip_exit_prompt=self.skip_exit_prompt,watching_history=self.history,history_rows=self.history_rows.currentIndex()+1,history_limit=self.history_limit,favorite_limit=self.favorite_limit,history_tile_size=self.history_tile_size.value(),favorite_tile_size=self.favorite_tile_size.value(),favorite_rows=self.rows_toggle.currentIndex()+1,screensaver_minutes=self.saver.minutes,playback=self.playback,last_page=self.last_page,resume_title=self.resume_title,preview_key=self.preview_key,removed=sorted(self.removed),visibility=self.visibility.currentText(),order=self.order,favorites=sorted(self.favorites),custom=self.custom,opens=self.opens,sort=self.sort.currentText(),size=self.size_slider.value()), indent=2, ensure_ascii=True))
         tmp.replace(self.settings)
 
     def selected(self):
@@ -1277,7 +1344,9 @@ class Room(QWidget):
             item=QListWidgetItem(STAR_PREFIX.get(a.get("stars",0),"")+a["name"])
             item.setData(ROLE + 1, key in self.favorites)
             item.setData(ROLE, key)
-            (self.shelf if in_shelf else self.grid).addItem(item)
+            if in_shelf and self.shelf.count() >= self.favorite_limit and self.library_hidden:
+                continue
+            (self.shelf if in_shelf and self.shelf.count() < self.favorite_limit else self.grid).addItem(item)
             self.items[key] = item
         for view in (self.shelf,self.grid):
             if view.count():view.setCurrentRow(0)
@@ -1357,7 +1426,7 @@ class Room(QWidget):
         if not 20 <= cfg.getint("Controller", "snap_duration_ms", fallback=80) <= 500:
             raise ValueError("Use a snap duration between 20 and 500 milliseconds.")
         cfg.getboolean("Updates","check_for_releases",fallback=True)
-        for key, low, high, default in (("continue_watching_limit",1,12,12),("favorites_heading_pixels",16,64,30)):
+        for key, low, high, default in (("continue_watching_limit",1,15,12),("favorites_heading_pixels",16,64,30)):
             if not low <= cfg.getint("Library",key,fallback=default) <= high:
                 raise ValueError(f"{key} must be between {low} and {high}.")
 
@@ -1372,7 +1441,10 @@ class Room(QWidget):
             return
         self.config_stamp = stamp
         self.load_snap_duration()
-        self.history_limit, pixels, self.release_check.automatic = preferences(self.data)
+        configured_history, pixels, self.release_check.automatic = preferences(self.data)
+        if configured_history != self.config_history_limit:
+            self.config_history_limit = self.history_limit = configured_history
+            self.save()
         self.fav_label.setStyleSheet(f"font:600 {pixels}px 'Segoe UI'")
         self.library_heading.setStyleSheet(f"font:600 {self.tuning['library_heading_pixels']}px 'Segoe UI'")
         self.resume_heading.setStyleSheet(f"font:600 {self.tuning['continue_watching_heading_pixels']}px 'Segoe UI'")
@@ -1448,14 +1520,35 @@ class Room(QWidget):
         self.fit_grid()
         self.save()
 
+    def shelf_size_slider(self, layout, label, value):
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(QLabel("Tile size"))
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setAccessibleName(f"{label} tile size")
+        slider.setRange(60, 150)
+        slider.setValue(shelf_value(value, 100, 60, 150))
+        slider.setFixedWidth(100)
+        slider.setStyleSheet(SLIDERS)
+        row.addWidget(slider)
+        layout.addLayout(row)
+        slider.valueChanged.connect(self.change_favorite_rows)
+        return slider
+
     def resize_library_shelves(self, delta):
         if self.shelf_drag_origin is None:
             self.shelf_drag_origin = self.shelf_extra
-        self.shelf_extra = max(-260, min(300, self.shelf_drag_origin + delta))
-        self.fit_grid()
+        size = max(-260, min(300, self.shelf_drag_origin + delta))
+        if size != self.shelf_extra:
+            self.shelf_extra = size
+            if not self.shelf_fit_timer.isActive():
+                self.shelf_fit_timer.start()
 
     def finish_library_drag(self):
         self.shelf_drag_origin = None
+        if self.shelf_fit_timer.isActive():
+            self.shelf_fit_timer.stop()
+            self.fit_grid()
         self.save()
 
     def update_home_clock(self):
@@ -1466,6 +1559,7 @@ class Room(QWidget):
             weather = getattr(self.launcher,"weather_widget",None)
             if weather and self.launcher.config_data.get("show_weather",True):
                 parts.extend(label.text() for label in weather.findChildren(QLabel) if label.text() and "<" not in label.text())
+            self.home_clock.setToolTip(weather.toolTip() if weather and self.launcher.config_data.get("show_weather", True) else "")
             self.home_clock.setText("   ".join(part for part in parts if part))
             self.home_clock.setVisible(bool(self.home_clock.text()))
 
@@ -1509,9 +1603,19 @@ class Room(QWidget):
             allowance = round(max(0, extra) * .35)
             sw = max(132, min(sw + round(extra / (.54 * rows)), favorite_limit + allowance))
             featured_width = max(132, min(featured_width + round(extra / .47), history_limit + allowance))
+            favorite_ceiling = max(sw, int((shelf_budget - 70) / (.54 * rows)))
+            history_ceiling = max(featured_width, int((shelf_budget - 110) / .47))
+            sw = min(favorite_ceiling, round(sw * self.favorite_tile_size.value() / 100))
+            featured_width = min(history_ceiling, round(featured_width * self.history_tile_size.value() / 100))
+            if self.shelf_extra <= -100 and not self.library_hidden:
+                # Keep room for two Library rows even when the shelf size sliders are high.
+                library_row = max(56, round(min(self.size_slider.value(), 255) * .54))
+                shelf_height = max(110, shelf_budget - 2 * library_row + 55)
+                sw = min(sw, max(115, round((shelf_height - 47) / (.54 * rows))))
+                featured_width = min(featured_width, max(115, round((shelf_height - 100) / .47)))
             self.shelf.setGridSize(QSize(sw,int(sw*.54)))
             self.shelf.setFixedHeight(int(sw*.54)*rows + 4 + self.shelf.horizontalScrollBar().sizeHint().height() + 2*self.shelf.frameWidth())
-            self.history_card_size = QSize(featured_width, round(featured_width * .47) + 45)
+            self.history_card_size = QSize(featured_width, max(132, round(featured_width * .47) + 45))
             self.update_resume()
             resume_height = self.resume_section.sizeHint().height() if not self.resume_section.isHidden() else 0
             favorite_height = self.favorites_section.sizeHint().height() if not self.shelf.isHidden() else 0
@@ -1531,7 +1635,7 @@ class Room(QWidget):
         preferred = self.size_slider.value()
         if self.shelf_extra <= -100:
             two_rows = max(1, (viewport.height() - 8) // 2)
-            row_limit = max(104, int(two_rows / .54))
+            row_limit = max(100, int(two_rows / .54))
             preferred = min(preferred, row_limit)
             columns = max(1, math.ceil(width / row_limit))
         else:
@@ -1555,14 +1659,46 @@ class Room(QWidget):
 
     def show_context_menu(self, menu, position, origin):
         from PyQt6 import sip
+        menu.setProperty("tileContext", True)
         def restore():
             if sip.isdeleted(origin) or not origin.isVisible() or QApplication.activeModalWidget() or QApplication.activePopupWidget():
                 return
             if QApplication.activeWindow() is self.launcher:
                 origin.setFocus(Qt.FocusReason.PopupFocusReason)
-        menu.aboutToHide.connect(lambda: QTimer.singleShot(0, restore))
+        menu.aboutToHide.connect(lambda: None if menu.property("typingDismissed") else QTimer.singleShot(0, restore))
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(position)
+
+    def physical_typing(self, receiver=None, event=None):
+        from PyQt6.QtCore import QCoreApplication
+        from PyQt6.QtWidgets import QPlainTextEdit, QTextEdit
+        manager = self.launcher.joystick_manager
+        manager.input_device = "keyboard"
+        panel = manager.keyboard_panel
+        popup = QApplication.activePopupWidget()
+        popup = popup if isinstance(popup, QMenu) and popup.property("tileContext") else None
+        if not popup and not (panel and panel.isVisible()):
+            return False
+        target = panel.target if panel and panel.isVisible() else QApplication.focusWidget()
+        if popup:
+            popup.setProperty("typingDismissed", True)
+            popup.close()
+        if panel and panel.isVisible():
+            panel.retain_text_focus = True
+            panel.close()
+        if event is None:
+            return False
+        editors = (QLineEdit, QPlainTextEdit, QTextEdit)
+        if isinstance(receiver, editors):
+            return False
+        if not isinstance(target, editors) or not target.isVisible():
+            if self.stack.currentWidget() is not self.library_page or QApplication.activeModalWidget():
+                return False
+            target = self.search
+        target.setFocus(Qt.FocusReason.OtherFocusReason)
+        QCoreApplication.postEvent(target, QKeyEvent(event.type(), event.key(), event.modifiers(),
+                                                    event.text(), event.isAutoRepeat(), event.count()))
+        return True
 
     def tile_menu(self, view, point):
         item = view.itemAt(point)
@@ -1819,6 +1955,33 @@ class Room(QWidget):
                 target.setCurrentItem(item)
                 target.scrollToItem(item)
 
+    def navigate_favorites(self, key):
+        shelf = self.shelf
+        current = shelf.currentRow()
+        if current < 0:
+            return
+        rows = self.rows_toggle.currentIndex() + 1
+        column, row = divmod(current, rows)
+        target = None
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            adjacent = column + (-1 if key == Qt.Key.Key_Left else 1)
+            if 0 <= adjacent * rows < shelf.count():
+                target = min(adjacent * rows + row, shelf.count() - 1)
+        elif key == Qt.Key.Key_Up:
+            if row:
+                target = current - 1
+            else:
+                self.rows_toggle.setFocus()
+                self.launcher.sound_manager.navigate()
+        elif row + 1 < rows and current + 1 < shelf.count():
+            target = current + 1
+        else:
+            self.focus_neighbor(shelf, key)
+        if target is not None:
+            shelf.setCurrentRow(target)
+            shelf.scrollToItem(shelf.currentItem())
+            self.launcher.sound_manager.navigate()
+
     def focus_search_results(self):
         if not self.search.text().strip() or self.stack.currentWidget() is not self.library_page:
             return False
@@ -1899,6 +2062,12 @@ class Room(QWidget):
 
         self.pool.start(load)
 
+    def backdrop_pointer_moved(self):
+        if self.library_page.fade.state() == QVariantAnimation.State.Running:
+            self.library_page.fade.pause()
+        if self.library_page.fade.state() == QVariantAnimation.State.Paused:
+            self.backdrop_pointer_idle.start()
+
     def apply_card_backdrop(self, card, stamp, image):
         self.backdrop_job = None
         if cache_path(self.resume_frames, card.mark.get("key", "")) != stamp[0]:
@@ -1923,7 +2092,9 @@ class Room(QWidget):
         if event.type() == event.Type.Resize and obj is self.grid.viewport():
             QTimer.singleShot(0, self.fit_library_tiles)
         if obj in self.cards:
-            if event.type() in (event.Type.Enter, event.Type.FocusIn):
+            if event.type() == event.Type.MouseMove:
+                self.backdrop_pointer_moved()
+            elif event.type() in (event.Type.Enter, event.Type.FocusIn):
                 self.backdrop_leave.stop()
                 if event.type() == event.Type.FocusIn:
                     self.history_scroll.ensureWidgetVisible(obj, 4, 0)
@@ -2022,23 +2193,8 @@ class Room(QWidget):
                             origin = self.active
                             origin.setFocus()
                         if isinstance(origin,QListWidget):
-                            if origin is self.shelf and key in arrows[2:] and origin.currentItem():
-                                center = origin.visualItemRect(origin.currentItem()).center()
-                                step = origin.gridSize().height()
-                                next_pos = center + QPoint(0, -step if key == Qt.Key.Key_Up else step)
-                                neighbor = origin.itemAt(next_pos) if origin.viewport().rect().contains(next_pos) else None
-                                if neighbor:
-                                    origin.setCurrentItem(neighbor)
-                                    self.launcher.sound_manager.navigate()
-                                elif key == Qt.Key.Key_Up:
-                                    x = origin.viewport().mapToGlobal(center).x()
-                                    controls = [w for w in (self.cat, self.visibility, self.sort, self.size_slider)
-                                                if w.isVisible() and w.isEnabled()]
-                                    if controls:
-                                        min(controls, key=lambda w: abs(w.mapToGlobal(w.rect().center()).x()-x)).setFocus()
-                                        self.launcher.sound_manager.navigate()
-                                else:
-                                    self.focus_neighbor(origin,key)
+                            if origin is self.shelf and origin.currentItem():
+                                self.navigate_favorites(key)
                                 return True
                             previous = origin.currentRow()
                             if origin is self.grid or key in arrows[:2] or self.rows_toggle.currentIndex() == 1:
@@ -2098,23 +2254,44 @@ class Room(QWidget):
         self.next.setEnabled(self.web_index + 1 < len(self.web_pages))
 
     def remember_web_page(self, address):
-        if QUrl(address).scheme() not in ("https", "http"):
+        url = QUrl(address)
+        restoring, self.web_restoring = self.web_restoring, False
+        if url.scheme() not in ("https", "http") or not url.host() or url.userInfo():
             return
-        if any(key.startswith("__cf_chl") for key, _ in QUrlQuery(QUrl(address)).queryItems()):
+        items = QUrlQuery(url).queryItems()
+        if any(key.startswith("__cf_chl") for key, _ in items):
             return
-        if self.web_restoring:
+        if self.google_search_host(url):
+            if url.path() == "/url":
+                return
+            query = QUrlQuery(url)
+            for tracking in ("ved", "ei", "sei", "oq", "uact", "sclient", "sourceid", "iflsig",
+                             "gs_lcrp", "sca_esv", "sxsrf", "biw", "bih", "dpr"):
+                query.removeAllQueryItems(tracking)
+            url.setQuery(query if not query.isEmpty() else QUrlQuery())
+            address = bytes(url.toEncoded()).decode("ascii")
+        if restoring and self.web_index >= 0:
             _, search = self.web_pages[self.web_index]
             self.web_pages[self.web_index] = (address, search)
-            self.web_restoring = False
         elif self.web_index < 0 or self.web_pages[self.web_index][0] != address:
             self.web_pages = self.web_pages[:self.web_index + 1] + [(address, None)]
             self.web_pages = self.web_pages[-100:]
+            self.web_list_playback = (self.web_list_playback[:self.web_index + 1] + [self.list_playback])[-100:]
             self.web_index = len(self.web_pages) - 1
+        else:
+            self.web_list_playback[self.web_index] = self.list_playback
         self.update_web_history_controls()
+
+    @staticmethod
+    def google_search_host(url):
+        host = url.host().casefold().removeprefix("www.")
+        return bool(re.fullmatch(r"google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})", host))
 
     def remember_web_search(self, address, query):
         if (self.web_restoring or not isinstance(address, str) or not isinstance(query, str)
                 or QUrl(address) != QUrl(self.last_page)):
+            return
+        if self.google_search_host(QUrl(address)):
             return
         self.remember_web_page(self.last_page)
         if self.web_index < 0 or self.web_pages[self.web_index][0] != self.last_page:
@@ -2122,10 +2299,12 @@ class Room(QWidget):
         entry = (self.last_page, query[:300])
         if self.web_pages[self.web_index][1] is None:
             self.web_pages = (self.web_pages[:self.web_index+1] + [entry])[-100:]
+            self.web_list_playback = (self.web_list_playback[:self.web_index+1] + [self.list_playback])[-100:]
             self.web_index = len(self.web_pages) - 1
         elif self.web_pages[self.web_index] != entry:
             self.web_pages[self.web_index] = entry
             self.web_pages = self.web_pages[:self.web_index+1]
+            self.web_list_playback = self.web_list_playback[:self.web_index+1]
         self.update_web_history_controls()
 
     def move_web_history(self, delta):
@@ -2137,6 +2316,7 @@ class Room(QWidget):
         from time import monotonic
         from uuid import uuid4
         self.web_index = index
+        self.list_playback = self.web_list_playback[index]
         self.web_restoring = True
         address, query = self.web_pages[index]
         restore = None if query is None else (QUrl(address).host().lower().removeprefix("www."),
@@ -2190,6 +2370,7 @@ class Room(QWidget):
         if self.player_state is not None:self.player_fullscreen(False)
         if self.direct:self.direct.stop()
         self.close_browser()
+        self.list_playback = False
         self.stack.setCurrentIndex(0);self.show();self.raise_()
         if self.launcher.settings_menu.is_open:self.launcher.settings_menu.close_menu()
         self.active.setFocus();self.queue_art()
@@ -2236,7 +2417,9 @@ class Room(QWidget):
         if self.direct is None:
             self.direct=DirectPlayer(self);self.stack.addWidget(self.direct)
         self.page_changed(target)
-        self.stack.setCurrentWidget(self.direct);self.direct.open(target)
+        self.stack.setCurrentWidget(self.direct)
+        self.direct.open(target)
+        self.direct.setFocus()
 
     def make_resume_card(self):
         button = QPushButton()
@@ -2302,59 +2485,103 @@ class Room(QWidget):
         self.remove_resume_entries((mark,))
 
     def manage_resume(self):
+        self.manage_shelf(False)
+
+    def manage_shelf(self, favorites):
         from PyQt6.QtWidgets import QDialog, QDialogButtonBox
 
+        name = "Favorites" if favorites else "Continue Watching"
         dialog = QDialog(self)
-        dialog.setWindowTitle("Manage Continue Watching")
-        dialog.setStyleSheet(CONTROLS + """
-            QDialog {background:#1c1f25;}
-            QListWidget {background:#16191f;}
-            QListWidget::item {padding:8px;}
-        """)
+        dialog.setWindowTitle("Manage " + name)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setProperty("shelfManager", True)
+        dialog.setCursor(self.launcher.cursor())
+        dialog.setStyleSheet(CONTROLS + "QDialog {background:#1c1f25;} QListWidget {background:#16191f;}")
         layout = QVBoxLayout(dialog)
+        count_row = QHBoxLayout()
+        label = QLabel()
+        count_row.addWidget(label)
+        limit = QSlider(Qt.Orientation.Horizontal)
+        limit.setAccessibleName(name + " visible tile limit")
+        limit.setRange(1, 15)
+        count_row.addWidget(limit, 1)
+        layout.addLayout(count_row)
+
+        def render_limit(value):
+            label.setText(f"Visible tiles   {value} / 15")
+            warning = "More than 12 tiles may reduce performance" if value > 12 else ""
+            limit.setToolTip(warning)
+            limit.setStyleSheet(SLIDERS + ("QSlider::sub-page:horizontal {background:#d75762;}" if warning else ""))
+
+        limit.setValue(self.favorite_limit if favorites else self.history_limit)
+        render_limit(limit.value())
+
+        def update_limit(value):
+            render_limit(value)
+            if favorites:
+                self.favorite_limit = value
+                self.rebuild()
+            else:
+                self.history_limit = value
+                self.update_resume()
+                self.fit_grid()
+            self.save()
+
+        limit.valueChanged.connect(update_limit)
         entries = QListWidget()
-        entries.setAccessibleName("Continue Watching entries")
+        entries.setAccessibleName(name + " entries")
         layout.addWidget(entries)
-        for mark in self.history:
-            address = mark["key"]
-            item = QListWidgetItem(mark.get("title") or address)
-            item.setData(ROLE, mark)
+        records = ((self.apps[key]["name"], key) for key in self.order if key in self.favorites and key in self.apps) if favorites else (
+            (mark.get("title") or mark["key"], mark) for mark in self.history)
+        for title, record in records:
+            item = QListWidgetItem(title, entries)
+            item.setData(ROLE, record)
             item.setCheckState(Qt.CheckState.Unchecked)
-            entries.addItem(item)
         entries.setCurrentRow(0)
+
         actions = QHBoxLayout()
         layout.addLayout(actions)
         def select_all():
             for index in range(entries.count()):
                 entries.item(index).setCheckState(Qt.CheckState.Checked)
             entries.setFocus()
+
         self.button(actions, "Select all", select_all)
         actions.addStretch()
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        remove = buttons.addButton("Remove selected", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        remove = buttons.addButton("Remove selected", QDialogButtonBox.ButtonRole.ActionRole)
         remove.setEnabled(False)
-        buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         actions.addWidget(buttons)
 
-        def selected_items():
-            return [entries.item(index).data(ROLE) for index in range(entries.count())
+        def checked():
+            return [entries.item(index) for index in range(entries.count())
                     if entries.item(index).checkState() == Qt.CheckState.Checked]
 
-        def update_remove(_):
-            count = len(selected_items())
-            remove.setText(f"Remove selected ({count})" if count else "Remove selected")
-            remove.setEnabled(bool(count))
+        def update_remove(*_):
+            selected = len(checked())
+            remove.setText(f"Remove selected ({selected})" if selected else "Remove selected")
+            remove.setEnabled(bool(selected))
+
+        def remove_selected():
+            items = checked()
+            values = [item.data(ROLE) for item in items]
+            if favorites:
+                self.favorites.difference_update(values)
+                self.save()
+                self.rebuild()
+            else:
+                self.remove_resume_entries(values)
+            for item in items:
+                entries.takeItem(entries.row(item))
+            update_remove()
 
         entries.itemChanged.connect(update_remove)
-        entries.setFocus()
+        remove.clicked.connect(remove_selected)
         screen = self.screen().availableGeometry()
-        dialog.resize(min(630, screen.width()-48), min(450, screen.height()-48))
-        try:
-            if dialog.exec():
-                self.remove_resume_entries(selected_items())
-        finally:
-            dialog.deleteLater()
+        dialog.resize(min(630, screen.width() - 48), min(460, screen.height() - 48))
+        dialog.open()
+        limit.setFocus()
 
     def remove_resume_entries(self, entries):
         identities = set().union(*(watching_keys(mark) for mark in entries))
@@ -2387,13 +2614,8 @@ class Room(QWidget):
         self.open_saved(mark["key"],mark.get("title",""),mark)
 
     def open_saved(self, address, title="", mark=None):
-        key = provider_backup.page_key(address)
-        linked = self.backup_for(address)
-        keys = {key}
-        if linked:
-            keys.add(provider_backup.page_key(linked))
-        mark = mark or next((m for m in self.history if provider_backup.page_key(m["key"]) in keys), {})
-        self.launch_provider(address,title,mark,set())
+        from_list = mark is None
+        self.launch_provider(address, title, mark or {}, set(), from_list=from_list)
 
     def remember_catalog(self,address,link):
         if isinstance(link,str) and len(link)<1024 and QUrl(link).host() in ("themoviedb.org","www.themoviedb.org") and provider_backup.media_id(link):
@@ -2424,29 +2646,71 @@ class Room(QWidget):
         if isinstance(info,dict) and QUrl(info.get("url","")) == QUrl(self.last_page):
             title = info.get("title","")
         inherited = self.provider_chain_title if provider_backup.page_key(self.last_page) == self.provider_chain_key else ""
-        self.try_provider(self.last_page, provider_search_title(title, inherited))
+        path = QUrl(self.last_page).path().strip("/").split("/")
+        if inherited and (path == [""] or "search" in path):
+            self.try_provider(self.last_page, provider_search_title(inherited, title))
+        else:
+            self.try_provider(self.last_page, provider_search_title(title, inherited))
 
     def sync_browser_cursor(self, hidden):
         if not self.browser or not self.browser.isVisible():
             return
-        style = "* { cursor: none !important }" if hidden else f"html, body, a, button {{ cursor: {self.browser_cursor} }}"
+        if hidden:
+            style = "* { cursor: none !important }"
+        elif self.loading:
+            style = self.browser_busy_css
+        else:
+            style = f"html, body, a, button {{ cursor: {self.browser_cursor} }}"
         script = """(() => {
+          if (!document.documentElement) return;
           let node = document.getElementById('channelroom-pointer-style');
           if (!node) {
             node = document.createElement('style');
             node.id = 'channelroom-pointer-style';
             document.documentElement.appendChild(node);
           }
-          node.textContent = %s;
-        })()""" % json.dumps(style)
+          const style = %s;
+          if (node.textContent !== style) node.textContent = style;
+          window.__channelroomCursorSnap?.(%s);
+        })()""" % (json.dumps(style), json.dumps(self.launcher.config_data.get("gamepad_cursor_snap", False)))
         if hasattr(self.browser, "command"):
             self.browser.command(9, script)
         else:
             self.page.runJavaScript(script)
 
+    def advance_loading_cursor(self):
+        if self.loading and self.browser_busy_cursors and self.browser and self.browser.isVisible():
+            delay, cursor = self.browser_busy_cursors[self.browser_busy_index]
+            self.browser_panel.setCursor(cursor)
+            if hasattr(self.browser, "show_working_cursor"):
+                self.browser.show_working_cursor()
+            self.browser_busy_index = (self.browser_busy_index + 1) % len(self.browser_busy_cursors)
+            self.browser_busy_timer.start(delay)
+
+    def set_browser_loading(self, loading):
+        was_loading = self.loading
+        self.loading = loading
+        self.update_browser_load_button()
+        if loading:
+            if not was_loading:
+                self.browser_busy_index = 0
+                self.browser_panel.setCursor(Qt.CursorShape.BusyCursor)
+                self.advance_loading_cursor()
+        else:
+            self.browser_busy_timer.stop()
+            self.browser_panel.unsetCursor()
+            if hasattr(self.browser, "release_working_cursor"):
+                self.browser.release_working_cursor()
+        QTimer.singleShot(0, lambda: self.sync_browser_cursor(
+            self.launcher.joystick_manager.hidden_pointer_at is not None))
+
     def fill_provider_search(self):
         from time import monotonic
         self.sync_browser_cursor(getattr(self.launcher.joystick_manager, "hidden_pointer_at", None) is not None)
+        if self.provider_episode_hint and self.browser and hasattr(self.browser, "command"):
+            host, title, season, episode, request, deadline = self.provider_episode_hint
+            if monotonic() < deadline and provider_backup.search_host_matches(host, QUrl(self.last_page).host()):
+                self.browser_script(provider_backup.episode_link_script(title, season, episode, request))
         pending = getattr(self,"pending_provider_search",None)
         if not pending:
             return
@@ -2470,21 +2734,62 @@ class Room(QWidget):
                     "(({request,state} = {}) => ({request,state}))(window.__channelroomProviderSearch)", received)
             QTimer.singleShot(400, check)
 
-    def provider_search_finished(self, request, state):
+    def provider_search_running(self):
+        return bool(self.pending_provider_search and monotonic() < self.pending_provider_search[3])
+
+    def cancel_provider_search(self):
+        self.provider_episode_hint = None
+        pending, self.pending_provider_search = self.pending_provider_search, None
+        if pending and self.browser:
+            request = json.dumps(pending[2])
+            self.browser_script(f"""(() => {{
+                const task = window.__channelroomProviderSearch;
+                if (task?.request === {request} && task.active) task.stop();
+            }})()""")
+            self.update_browser_load_button()
+
+    def update_browser_load_button(self):
+        self.reload.setText("Stop" if self.loading or self.pending_provider_search else "Reload")
+
+    def expire_provider_search(self, pending):
+        if self.pending_provider_search is pending:
+            self.cancel_provider_search()
+
+    def toggle_browser_loading(self):
+        if not (self.loading or self.pending_provider_search):
+            self.browser.reload()
+            return
+        self.cancel_provider_search()
+        self.pending = None
+        self.web_restoring = False
+        self.browser.stop()
+        self.set_browser_loading(False)
+
+    def provider_search_finished(self, request, state, point=None):
         pending = self.pending_provider_search
         if not pending or pending[2] != request:
             return
         host, title, *_ = pending
-        if state not in ("done", "search-open", "cancelled", "fill", "enter", "unavailable"):
+        if state not in ("done", "search-open", "cancelled", "fill", "enter", "open", "unavailable"):
             return
-        if state in ("fill", "enter"):
+        if state in ("fill", "enter", "open"):
             if (not self.browser or not self.browser.isVisible() or not hasattr(self.browser, "command")
                     or not provider_backup.search_host_matches(host, QUrl(self.last_page).host())):
+                return
+            if state == "open":
+                if (host == "movy.sx" and isinstance(point, list) and len(point) == 2
+                        and all(type(v) in (int, float) and 0 <= v < 12000 for v in point)
+                        and not QApplication.activeModalWidget() and not self.launcher.settings_menu.is_open):
+                    x, y = point
+                    for event_type, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
+                        self.browser.command(13, json.dumps(dict(type=event_type, x=x, y=y, button="left",
+                                                                 buttons=buttons, clickCount=1)))
                 return
             if state == "fill":
                 self.browser.command(10, json.dumps({"text": title}))
                 return
         self.pending_provider_search = None
+        self.update_browser_load_button()
         if not self.browser or not self.browser.isVisible():
             return
         if state == "search-open" and len(pending) == 4:
@@ -2496,6 +2801,22 @@ class Room(QWidget):
         elif state == "unavailable" and len(pending) == 4:
             self.notice("Couldn’t find this provider’s search box.", "Copy title",
                         lambda: QApplication.clipboard().setText(title), top=True)
+
+    def offer_provider_episode(self, request, page, address):
+        hint = self.provider_episode_hint
+        if not (hint and isinstance(page, str) and isinstance(address, str)
+                and hint[4] == request and monotonic() < hint[5] and self.browser and self.browser.isVisible()):
+            return
+        current, link = QUrl(page), QUrl(address)
+        if (current != QUrl(self.last_page) or not provider_backup.search_host_matches(hint[0], current.host())
+                or not link.isValid() or link.userInfo() or link == current
+                or (link.scheme(), link.host(), link.port()) != (current.scheme(), current.host(), current.port())):
+            return
+        _, title, season, episode, *_ = hint
+        self.provider_episode_hint = None
+        self.notice(f"{title} · Season {season}, Episode {episode}", "Open episode",
+                    lambda: self.navigate(address, from_list=self.list_playback)
+                    if current == QUrl(self.last_page) else None, top=True, timeout=9500)
 
     def try_provider(self,address,title,mark=None,tried=None):
         from PyQt6.QtWidgets import QDialog, QDialogButtonBox
@@ -2512,7 +2833,7 @@ class Room(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle("Other ways to watch")
         dialog.setProperty("providerChooser", True)
-        dialog.setStyleSheet(MENU + " QDialog {background:#18202b;color:white} QListWidget{padding:5px;background:#202a36;color:white} QListWidget::item{padding:10px} QListWidget::item:selected{background:#385572}")
+        dialog.setStyleSheet(MENU + " QDialog {background:#18202b;color:white} QListWidget{padding:5px;background:#202a36;color:white} QListWidget::item{padding:10px} QListWidget::item:selected{background:#385572} QListWidget::item:hover{background:#4a6b89}")
         dialog.resize(min(self.width()-30,620),390)
         layout = QVBoxLayout(dialog)
         heading = QLabel(title or "Choose a provider")
@@ -2531,6 +2852,9 @@ class Room(QWidget):
         favorite_sort.setChecked(self.provider_favorites_first)
         filters.addWidget(favorite_sort)
         options = QListWidget()
+        options.setObjectName("providerOptions")
+        options.setMouseTracking(True)
+        options.viewport().setMouseTracking(True)
         options.setAccessibleName("Providers")
         options.setIconSize(QSize(24,24))
         layout.addWidget(options)
@@ -2651,14 +2975,17 @@ class Room(QWidget):
                         return
                 from time import monotonic
                 from uuid import uuid4
+                coordinates = provider_backup.episode_coordinates(address, title)
+                if not coordinates and provider_backup.page_key(address) == self.provider_chain_key:
+                    coordinates = self.provider_chain_episode
                 dialog.accept()
                 waves_url = provider_backup.waves_search_url(target, title, address)
                 if waves_url:
-                    self.launch_provider(waves_url, title, {}, excluded)
+                    self.launch_provider(waves_url, title, {}, excluded, episode=coordinates, from_list=self.list_playback)
                     return
                 pending = (QUrl(target).host().lower().removeprefix("www."),
                            provider_backup.search_title(title)[:300], uuid4().hex, monotonic()+24)
-                self.launch_provider(target, title, {}, excluded, pending)
+                self.launch_provider(target, title, {}, excluded, pending, episode=coordinates, from_list=self.list_playback)
                 QTimer.singleShot(24100, lambda: self.provider_search_finished(pending[2], "unavailable"))
                 return
             if kind == "paste":
@@ -2672,7 +2999,7 @@ class Room(QWidget):
                 self.provider_links.setdefault(provider_backup.page_key(target),address)
                 self.save()
             dialog.accept()
-            self.launch_provider(target,title,mark,excluded)
+            self.launch_provider(target, title, mark, excluded, from_list=self.list_playback)
         buttons.accepted.connect(advance)
         entry.returnPressed.connect(advance)
         options.itemActivated.connect(advance)
@@ -2689,8 +3016,15 @@ class Room(QWidget):
         self.recovery = None
         self.try_provider(address,recovery["title"],recovery["mark"],tried)
 
-    def launch_provider(self,address,title,mark,tried,search=None):
+    def launch_provider(self,address,title,mark,tried,search=None,*,episode=None,from_list=False):
+        panel = self.launcher.joystick_manager.keyboard_panel
+        if panel and panel.isVisible():
+            panel.retain_text_focus = True
+            panel.close()
         url = QUrl(address)
+        if from_list:
+            url = self.watchlists.without_timestamp(url)
+            mark = {}
         if mark and url.host().lower() in ("flystream.net","www.flystream.net") and url.path().startswith(("/movie/","/tv/","/show/")):
             query = QUrlQuery(url)
             for key, value in (("play","1"),("t",str(int(mark["position"])))):
@@ -2698,9 +3032,9 @@ class Room(QWidget):
                 query.addQueryItem(key,value)
             url.setQuery(query)
         target = bytes(url.toEncoded()).decode("ascii")
-        recovery = dict(key=provider_backup.page_key(target),title=title,mark=mark,tried=tried)
+        recovery = dict(key=provider_backup.page_key(target), title=title, mark=mark, tried=tried, episode=episode)
         self.navigate(target, recovery=recovery, bookmark=dict(mark,key=target) if mark else None,
-                      provider_search=search)
+                      provider_search=search, from_list=from_list)
 
     def update_resume(self):
         query = self.search.text().strip().casefold()
@@ -2783,7 +3117,7 @@ class Room(QWidget):
         saved = {k: mark[k] for k in ("position","duration")} if mark.get("key") == self.last_page else None
         if saved and self.recovery and self.recovery["tried"]:
             saved["transferred"] = True
-        return json.dumps(dict(url=self.last_page,saved=saved))
+        return json.dumps(dict(url=self.last_page,saved=saved, fresh=self.list_playback))
 
     def record_progress(self, progress):
         if not isinstance(progress,dict) or progress.get("key") != self.last_page:
@@ -2791,9 +3125,16 @@ class Room(QWidget):
         if settings_page(self.last_page):
             return
         position, duration = progress.get("position"), progress.get("duration")
-        if not all(isinstance(v,(float,int)) and math.isfinite(v) for v in (position,duration)) or not 0 < position <= duration:
+        if not all(isinstance(v,(float,int)) and math.isfinite(v) for v in (position,duration)) or not 0 <= position <= duration or duration <= 0:
             return
         self.current_media_page = self.last_page
+        if self.list_playback:
+            title = progress.get("title")
+            if isinstance(title, str) and not generic_title(title):
+                self.watchlists.repair_title(self.last_page, title.strip())
+            return
+        if not position:
+            return
         if movie_preview(self.last_page, duration):
             return
         self.remember_catalog(self.last_page,progress.get("catalog"))
@@ -2816,7 +3157,7 @@ class Room(QWidget):
             self.resume_title = recovery["title"] or self.resume_title
             if abs(duration-recovery["mark"].get("duration",duration)) < min(90,duration*.02):
                 self.history = [entry for entry in self.history if provider_backup.page_key(entry["key"]) not in recovery["tried"]]
-        self.history = unique_history([dict(mark, title=self.resume_title), *self.history])[:self.history_limit]
+        self.history = unique_history([dict(mark, title=self.resume_title), *self.history])[:15]
         self.preview_file = cache_path(self.resume_frames, self.last_page)
         self.playback = mark
         self.resume_request = None
@@ -2890,12 +3231,16 @@ class Room(QWidget):
             self.update_resume()
             self.save()
 
-    def navigate(self,url, recovery=None, bookmark=None, provider_search=None, browse_entry="", history=False):
+    def navigate(self,url, recovery=None, bookmark=None, provider_search=None, browse_entry="", history=False,
+                 from_list=False):
         if not history:
             self.web_restoring = False
+            self.list_playback = from_list
         self.lists_paused_page = None
         self.provider_chain_title = provider_search_title((recovery or {}).get("title"))
         self.provider_chain_key = (recovery or {}).get("key", "")
+        self.provider_chain_episode = (recovery or {}).get("episode")
+        self.cancel_provider_search()
         self.pending_provider_search = provider_search
         self.browse_entry = browse_entry
         if self.stack.currentWidget() is not getattr(self,"browser_panel",None):
@@ -2903,6 +3248,11 @@ class Room(QWidget):
         self.recovery, self.resume_request = recovery, bookmark
         target=QUrl.fromUserInput(url)
         if target.scheme() not in ("https","http") or not target.host():return
+        if self.provider_chain_episode and self.provider_chain_title:
+            from uuid import uuid4
+            self.provider_episode_hint = (target.host().lower().removeprefix("www."),
+                provider_backup.search_title(self.provider_chain_title), *self.provider_chain_episode,
+                uuid4().hex, monotonic() + 45)
         from .direct_player import DirectPlayer, MEDIA_SUFFIXES
         if target.path().lower().endswith(MEDIA_SUFFIXES):
             self.play_direct(target);return
@@ -2910,6 +3260,11 @@ class Room(QWidget):
         if self.browser is None:self.build_browser()
         self.show();self.raise_();self.stack.setCurrentWidget(self.browser_panel)
         self.pending=target
+        self.update_browser_load_button()
+        if provider_search:
+            delay = max(0, math.ceil((provider_search[3] - monotonic()) * 1000))
+            # Let the page report its final result before cleaning up a missing reply.
+            QTimer.singleShot(delay + 1000, lambda: self.expire_provider_search(provider_search))
         if self.ready:self.browser.setUrl(target)
         self.browser.setFocus()
 
@@ -2934,11 +3289,20 @@ class Room(QWidget):
         from .built_in_guard import Guard, ProtectedPage
         self.ready=False;self.pending=None
         panel=QWidget();self.browser_panel=panel;layout=QVBoxLayout(panel);layout.setContentsMargins(0,0,0,0)
-        row=self.band(layout)
-        toolbar = row.parentWidget()
+        toolbar = QFrame()
+        layout.addWidget(toolbar)
+        toolbar_layout = QVBoxLayout(toolbar)
+        toolbar_layout.setContentsMargins(0, 0, 0, 0)
+        toolbar_layout.setSpacing(0)
+        row = QHBoxLayout()
+        actions = QHBoxLayout()
+        toolbar_layout.addLayout(row)
+        toolbar_layout.addLayout(actions)
         toolbar.setObjectName("websiteBar")
         row.setContentsMargins(8,5,8,5)
         row.setSpacing(5)
+        actions.setContentsMargins(8,0,8,5)
+        actions.setSpacing(5)
         toolbar.setStyleSheet(CONTROLS + """
             QFrame#websiteBar {background:#202329;border:0;border-bottom:2px solid #8a8d93;}
             QLineEdit {background:#eaedf3;color:#1d2026;border:2px solid #eaedf3;border-radius:18px;padding:5px 14px;}
@@ -2960,18 +3324,21 @@ class Room(QWidget):
             button.setToolTip(name)
             button.setAccessibleName(name)
         self.prev.setEnabled(True);self.next.setEnabled(False)
-        self.reload=self.button(row,"Reload",lambda:self.browser.stop() if self.loading else self.browser.reload())
-        self.address=QLineEdit();self.address.setMinimumWidth(112);self.address.setAccessibleName("Website address");row.addWidget(self.address,1)
+        self.reload=self.button(row,"Reload",self.toggle_browser_loading)
+        self.address=QLineEdit();self.address.setMinimumWidth(170);self.address.setAccessibleName("Website address");row.addWidget(self.address,1)
         self.address.setProperty("controllerSearch", True)
         self.address.installEventFilter(self)
-        self.waves_button = self.button(row, "Search TV", lambda: self.navigate(self.waves_search_target))
+        self.waves_button = self.button(actions, "Search TV", lambda: self.navigate(self.waves_search_target))
         self.waves_button.hide()
-        self.lists_button(row)
-        self.button(row,"Other ways to watch",self.choose_from_page)
-        list_button = self.button(row,"Add to List ▾",lambda:self.watchlists.menu(list_button))
+        self.lists_button(actions)
+        self.button(actions,"Other ways to watch",self.choose_from_page)
+        list_button = self.button(actions,"Add to List ▾",lambda:self.watchlists.menu(list_button))
+        actions.addStretch()
         self.address.returnPressed.connect(lambda:self.navigate(self.address.text()))
         self.protection=QLabel(self);self.protection.hide()
-        gear = self.button(row, "", self.open_settings)
+        gear = QPushButton()
+        gear.clicked.connect(self.open_settings)
+        gear.installEventFilter(self)
         gear.setIcon(QIcon(str(self.assets / "icons" / "channelroom-settings.png")))
         gear.setIconSize(QSize(23,23))
         gear.setAccessibleName("Settings")
@@ -2979,9 +3346,8 @@ class Room(QWidget):
         gear.setStyleSheet("padding:0;")
         gear.setFixedSize(40, 40)
         self.browser_row = row
-        self.button(row, "Captions", self.select_captions)
-        self.window_controls(row)
-        row.addWidget(gear)
+        self.window_controls(actions)
+        actions.addWidget(gear)
         if sys.platform=="win32":
             from .edge_player import EdgePlayer
             self.loading=False;self.browser_row=row
@@ -3048,5 +3414,5 @@ class Room(QWidget):
         for i in range(row.count()):row.itemAt(i).widget().setVisible(visible)
 
     def progress(self,loading):
-        self.loading=loading;self.reload.setText("Stop" if loading else "Reload")
+        self.set_browser_loading(loading)
         history=self.browser.history();self.prev.setEnabled(True);self.next.setEnabled(history.canGoForward())

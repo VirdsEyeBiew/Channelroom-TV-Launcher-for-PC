@@ -1,44 +1,65 @@
 """Controller bindings shared by the layout editor and SDL input polling."""
 from .shortcut_icons import glyph, ShortcutStrip
-from .control_theme import SLIDERS
+from .control_theme import MENU, SLIDERS
 from PyQt6.QtGui import QIcon
 from PyQt6.QtCore import QSize
 import json
 from pathlib import Path
-from PyQt6.QtCore import Qt, QRectF, QPointF, QTimer, QElapsedTimer
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QFont
+from PyQt6.QtCore import Qt, QRectF, QPointF, QTimer, QElapsedTimer, QEvent
+from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPainterPathStroker, QPen, QFont, QTransform
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
 
 # SDL's standard game controller button order. Triggers use separate axis slots.
 CONTROLS = {
     0: ("Tap A", "select"), 17: ("Hold A", "right_click"), 1: ("B", "back"), 2: ("X", "context"), 3: ("Y", "keyboard"),
     4: ("View", "toolbar"), 6: ("Menu", "settings"),
-    7: ("Left stick click", "mute"), 8: ("Right stick click", "captions"),
+    7: ("Left stick click", "mute"), 8: ("Right stick click", "play_pause"),
     9: ("Left bumper", "quieter"), 10: ("Right bumper", "louder"),
     15: ("Left trigger", "rewind"), 16: ("Right trigger", "forward"),
+    11: ("D-pad up", "navigate_up"), 12: ("D-pad down", "navigate_down"),
+    13: ("D-pad left", "navigate_left"), 14: ("D-pad right", "navigate_right"),
 }
 ACTIONS = {"select":"Click pointer / open highlight", "back":"Back", "context":"Context menu",
            "keyboard":"On-screen keyboard", "toolbar":"Website toolbar", "settings":"Open settings", "fullscreen":"Fullscreen",
            "mute":"Mute", "captions":"Show first available captions", "quieter":"Volume down", "louder":"Volume up",
            "left_click":"Left click", "right_click":"Right click", "rewind":"Page up / seek backward",
-           "forward":"Page down / seek forward", "disabled":"Unassigned"}
+           "forward":"Page down / seek forward", "play_pause":"Play / pause",
+           "navigate_up":"Move up", "navigate_down":"Move down",
+           "navigate_left":"Move left", "navigate_right":"Move right", "disabled":"Unassigned"}
 KEYS = {"select":Qt.Key.Key_Space, "back":Qt.Key.Key_Escape, "fullscreen":Qt.Key.Key_F,
-        "mute":Qt.Key.Key_M, "captions":Qt.Key.Key_C, "rewind":Qt.Key.Key_J, "forward":Qt.Key.Key_L}
+        "mute":Qt.Key.Key_M, "captions":Qt.Key.Key_C, "rewind":Qt.Key.Key_J, "forward":Qt.Key.Key_L,
+        "play_pause":Qt.Key.Key_K, "navigate_up":Qt.Key.Key_Up, "navigate_down":Qt.Key.Key_Down,
+        "navigate_left":Qt.Key.Key_Left, "navigate_right":Qt.Key.Key_Right}
+
+def controller_family(pad):
+    name = pad.get_name().casefold() if pad else ""
+    if any(word in name for word in ("switch", "nintendo", "joy-con", "pro controller")):
+        return "nintendo"
+    if "xbox" not in name and any(word in name for word in
+            ("playstation", "dualsense", "dualshock", "ps4", "ps5", "sony", "wireless controller")):
+        return "playstation"
+    return "xbox"
+
 
 def button_labels(pad):
-    name = pad.get_name().casefold() if pad else ""
+    family = controller_family(pad)
     labels = {0:"A",1:"B",2:"X",3:"Y",4:"View",6:"Start",7:"L3",8:"R3",
               9:"LB",10:"RB",15:"LT",16:"RT"}
-    if any(word in name for word in ("playstation","dualsense","dualshock","ps4","ps5","sony","wireless controller")) and "xbox" not in name and "switch" not in name:
-        labels.update({0:"×",1:"○",2:"□",3:"△",4:"Share",6:"Options",9:"L1",10:"R1",15:"L2",16:"R2"})
-    elif any(word in name for word in ("switch","nintendo","joy-con","pro controller")):
+    if family == "playstation":
+        name = pad.get_name().casefold()
+        view = "Create" if "dualsense" in name or "ps5" in name else "Share"
+        labels.update({0:"×",1:"○",2:"□",3:"△",4:view,6:"Options",9:"L1",10:"R1",15:"L2",16:"R2"})
+    elif family == "nintendo":
         labels.update({0:"B",1:"A",2:"Y",3:"X",4:"−",6:"+",9:"L",10:"R",15:"ZL",16:"ZR"})
     labels[17] = "Hold " + labels[0]
+    labels.update({11:"↑",12:"↓",13:"←",14:"→"})
     return labels
 
 
 class PadLayout:
+    DEFAULT_DEADZONES = (23, 20)
+
     def __init__(self, path):
         self.path = Path(path)
         try:
@@ -49,82 +70,159 @@ class PadLayout:
             data = {}
         speed = data.get("cursor_percent", 100)
         self.speed = max(25, min(250, speed)) if type(speed) is int else 100
+        self.left_deadzone, self.right_deadzone = (
+            max(0, min(65, data[key])) if type(data.get(key)) is int else default
+            for key, default in zip(("left_deadzone", "right_deadzone"), self.DEFAULT_DEADZONES)
+        )
         self.bindings = {}
         for slot, (_, default) in CONTROLS.items():
             action = data.get(str(slot))
+            if slot == 8 and action == "captions" and data.get("layout_revision", 1) == 1:
+                action = default
             self.bindings[slot] = action if isinstance(action, str) and action in ACTIONS else default
 
-    def save(self, speed, bindings):
+    def save(self, speed, bindings, deadzones=None):
+        left, right = (self.left_deadzone, self.right_deadzone) if deadzones is None else deadzones
         temp = self.path.with_suffix(".tmp")
-        temp.write_text(json.dumps(dict(bindings, cursor_percent=speed), indent=2), encoding="utf-8")
+        temp.write_text(json.dumps(dict(bindings, cursor_percent=speed, layout_revision=2,
+                                        left_deadzone=left, right_deadzone=right), indent=2), encoding="utf-8")
         temp.replace(self.path)
         self.speed, self.bindings = speed, bindings
+        self.left_deadzone, self.right_deadzone = left, right
 
 
-class PadDiagram(QWidget):
+class PadDiagram:
     points = {0:(219,79),1:(235,64),2:(203,64),3:(219,48),
               4:(119,62),6:(167,62),7:(73,64),8:(173,100),
-              9:(76,29),10:(210,29),15:(76,21),16:(210,21)}
-
-    def __init__(self):
-        super().__init__()
-        self.slot = 0
-        self.setMinimumHeight(163)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        scale = min(self.width()/286, self.height()/165)
-        painter.translate((self.width()-286*scale)/2, (self.height()-165*scale)/2)
-        painter.scale(scale, scale)
-        self.draw_pad(painter, self.labels, self.slot)
+              9:(76,29),10:(210,29),15:(76,21),16:(210,21),"dpad":(104,96)}
 
     @classmethod
-    def draw_pad(cls, painter, labels, selected_slot=None):
+    def point(cls, slot, family):
+        if family == "playstation":
+            return {4:(93,44), 6:(194,44), 7:(109,98), 8:(177,98), "dpad":(74,63)}.get(slot, cls.points[slot])
+        if family == "nintendo":
+            return {7:(81,64), 8:(177,97), "dpad":(115,95)}.get(slot, cls.points[slot])
+        return cls.points[slot]
+
+    @classmethod
+    def control_shape(cls, slot, family):
+        x, y = cls.point(slot, family)
+        shape = QPainterPath()
+        if slot == "dpad":
+            shape.addRoundedRect(QRectF(x-13,y-4,26,8),2,2)
+            arm = QPainterPath()
+            arm.addRoundedRect(QRectF(x-4,y-13,8,26),2,2)
+            return shape.united(arm)
+        if slot in (15,16):
+            shape.moveTo(-18,6)
+            shape.cubicTo(-17,-2,-14,-10,-8,-11)
+            shape.quadTo(1,-14,11,-10)
+            shape.lineTo(14,5)
+            shape.closeSubpath()
+            return QTransform().translate(x,y).scale(-1 if slot == 16 else 1,1).map(shape)
+        width, height = {7:(34,34),8:(34,34),9:(42,9),10:(42,9),
+                         4:(33,12),6:(33,12)}.get(slot,(14,14))
+        shape.addRoundedRect(QRectF(x-width/2,y-height/2,width,height),height/2,height/2)
+        return shape
+
+    @classmethod
+    def draw_pad(cls, painter, labels, family, selected_slot=None):
         shell = QPainterPath(QPointF(63,29))
         shell.cubicTo(86,20,102,31,123,31)
         shell.lineTo(165,31)
         shell.cubicTo(199,31,207,18,228,32)
-        shell.cubicTo(250,45,274,117,267,143)
-        shell.cubicTo(258,170,235,150,213,124)
+        if family == "nintendo":
+            shell.cubicTo(254,43,274,109,260,132)
+            shell.cubicTo(249,148,232,144,213,124)
+        elif family == "playstation":
+            shell.cubicTo(256,36,267,112,269,146)
+            shell.cubicTo(259,170,242,155,213,124)
+        else:
+            shell.cubicTo(250,45,274,117,267,143)
+            shell.cubicTo(258,170,235,150,213,124)
         shell.cubicTo(204,114,195,116,182,116)
         shell.lineTo(104,116)
         shell.cubicTo(82,116,79,120,64,138)
-        shell.cubicTo(36,171,14,155,19,128)
+        if family == "nintendo":
+            shell.cubicTo(44,152,25,142,19,128)
+        else:
+            shell.cubicTo(36,171,14,155,19,128)
         shell.cubicTo(22,98,37,42,63,29)
         painter.setPen(QPen(QColor("#b9cada"),2))
         painter.setBrush(QColor("#23364a"))
         painter.drawPath(shell)
-        painter.setFont(QFont("Segoe UI",7,QFont.Weight.Bold))
+        if family == "playstation":
+            painter.setPen(QPen(QColor("#99abbc"),1))
+            painter.setBrush(QColor("#182434"))
+            painter.drawRoundedRect(QRectF(111,38,64,39),7,7)
         for slot in (15,16,9,10,7,8,4,6,0,1,2,3):
-            x,y = cls.points[slot]
+            x,y = cls.point(slot, family)
             selected = slot == selected_slot
             painter.setPen(QPen(QColor("#8fdefe" if selected else "#99abbc"),2 if selected else 1))
             painter.setBrush(QColor("#317aa2" if selected else "#132231"))
-            if slot in (15,16):
-                painter.save()
-                painter.translate(x,y)
-                if slot == 16:
-                    painter.scale(-1,1)
-                trigger = QPainterPath(QPointF(-18,6))
-                trigger.cubicTo(-17,-2,-14,-10,-8,-11)
-                trigger.quadTo(1,-14,11,-10)
-                trigger.lineTo(14,5)
-                trigger.closeSubpath()
-                painter.drawPath(trigger)
-                painter.restore()
-                continue
-            width,height = {7:(34,34),8:(34,34),9:(42,7),10:(42,7),
-                            4:(17,9),6:(17,9)}.get(slot,(14,14))
-            rect = QRectF(x-width/2,y-height/2,width,height)
-            painter.drawRoundedRect(rect,height/2,height/2)
+            shape = cls.control_shape(slot, family)
+            painter.drawPath(shape)
+            rect = shape.boundingRect()
             if slot in (7,8):
                 painter.drawEllipse(rect.adjusted(4,4,-4,-4))
-            if slot in (0,1,2,3,4,6):
-                painter.drawText(rect,Qt.AlignmentFlag.AlignCenter,labels[slot] if slot < 4 else ("−" if slot == 4 else "≡"))
-        painter.setPen(QPen(QColor("#9baebf"),6))
-        painter.drawLine(96,96,112,96)
-        painter.drawLine(104,88,104,104)
+            label = "Menu" if slot == 6 and family == "xbox" else labels[slot]
+            font = QFont("Segoe UI")
+            font.setBold(True)
+            font.setPixelSize(7 if slot in (4,6) else 8)
+            painter.setFont(font)
+            painter.setPen(QColor("#eef6fd"))
+            painter.drawText(rect,Qt.AlignmentFlag.AlignCenter,label)
+        x, y = cls.point("dpad", family)
+        direction_selected = selected_slot in (11, 12, 13, 14, "dpad")
+        painter.setPen(QPen(QColor("#8fdefe" if direction_selected else "#99abbc"),1))
+        painter.setBrush(QColor("#317aa2" if direction_selected else "#132231"))
+        painter.drawPath(cls.control_shape("dpad", family))
+        direction_font = QFont("Segoe UI Symbol")
+        direction_font.setPixelSize(5)
+        painter.setFont(direction_font)
+        for slot,dx,dy,arrow in ((13,-9,0,"◀"),(14,9,0,"▶"),(11,0,-9,"▲"),(12,0,9,"▼")):
+            painter.setPen(QColor("#9ee7ff" if selected_slot == slot else "#eef6fd"))
+            painter.drawText(QRectF(x+dx-3,y+dy-3,6,6),Qt.AlignmentFlag.AlignCenter,arrow)
+
+
+class BindingCombo(QComboBox):
+    """Use the same navigable menu as other Channelroom dropdowns."""
+
+    def __init__(self):
+        super().__init__()
+        self.dropdown = None
+
+    def showPopup(self):
+        if self.dropdown or not self.count():
+            return
+        menu = QMenu(self)
+        menu.setCursor(self.cursor())
+        menu.setStyleSheet(MENU)
+        menu.setMinimumWidth(self.width())
+        active = None
+        for index in range(self.count()):
+            action = menu.addAction(self.itemText(index))
+            action.setData(index)
+            action.setCheckable(True)
+            action.setChecked(index == self.currentIndex())
+            if action.isChecked():
+                active = action
+        menu.triggered.connect(lambda action: self.setCurrentIndex(action.data()))
+
+        def dismiss():
+            self.dropdown = None
+            menu.deleteLater()
+
+        self.dropdown = menu
+        menu.aboutToHide.connect(dismiss)
+        menu.popup(self.mapToGlobal(self.rect().bottomLeft()))
+        if active:
+            menu.setActiveAction(active)
+
+    def hidePopup(self):
+        if self.dropdown:
+            self.dropdown.close()
+        super().hidePopup()
 
 
 class ControllerGuideMap(QWidget):
@@ -136,7 +234,7 @@ class ControllerGuideMap(QWidget):
         ((16,),  (814, 15, 236, 55), "top", 16),
         ((4,),   (18, 118, 234, 63), "left", 4),
         (("left-stick", 7), (18, 211, 234, 91), "left", 7),
-        (("dpad",), (18, 332, 234, 63), "left", "dpad"),
+        ((11,12,13,14), (18, 327, 234, 139), "left", "dpad"),
         ((3,),   (870, 94, 232, 62), "right", 3),
         ((2,),   (870, 166, 232, 62), "right", 2),
         ((1,),   (870, 238, 232, 62), "right", 1),
@@ -144,16 +242,19 @@ class ControllerGuideMap(QWidget):
         ((6,"guide"), (304, 426, 264, 90), "bottom", 6),
         (("right-stick",8), (598, 426, 318, 90), "bottom", 8),
     )
-    PAD = QRectF(312, 116, 496, 289)
+    PAD = QRectF(360, 132, 400, 250)
 
-    def __init__(self):
+    def __init__(self, editable=False):
         super().__init__()
         self.setObjectName("controllerGuideMap")
-        self.setMinimumSize(868, 445)
+        self.setMinimumSize(868, 463)
         self.setAccessibleName("Controller and button callouts")
         self.buttons = {}
         self.cards = []
         self.labels = button_labels(None)
+        self.family = "xbox"
+        self.active_slot = None
+        self.hover_targets = {}
         for slots, geometry, side, anchor in self.CALLOUTS:
             card = QFrame(self)
             card.setObjectName("guideCallout")
@@ -162,15 +263,35 @@ class ControllerGuideMap(QWidget):
             layout.setHorizontalSpacing(7)
             layout.setVerticalSpacing(3)
             layout.setColumnStretch(1, 1)
+            self.register_highlight(card, anchor)
             for row, slot in enumerate(slots):
-                button, action = QLabel(), QLabel()
+                button = QLabel()
+                action = BindingCombo() if editable and slot in CONTROLS else QLabel()
                 button.setObjectName("buttonLabel")
                 button.setWordWrap(True)
-                action.setWordWrap(True)
+                if isinstance(action, QLabel):
+                    action.setWordWrap(True)
+                focus_slot = slot if slot in (11, 12, 13, 14) else anchor
+                self.register_highlight(button, focus_slot)
+                self.register_highlight(action, focus_slot)
                 layout.addWidget(button, row, 0)
                 layout.addWidget(action, row, 1)
                 self.buttons[slot] = button, action
             self.cards.append((card, QRectF(*geometry), side, anchor))
+
+    def register_highlight(self, widget, slot):
+        self.hover_targets[widget] = slot
+        widget.installEventFilter(self)
+
+    def eventFilter(self, widget, event):
+        if widget in self.hover_targets:
+            if event.type() in (QEvent.Type.Enter, QEvent.Type.FocusIn):
+                self.active_slot = self.hover_targets[widget]
+                self.update()
+            elif event.type() in (QEvent.Type.Leave, QEvent.Type.FocusOut):
+                self.active_slot = self.hover_targets.get(self.focusWidget())
+                self.update()
+        return super().eventFilter(widget, event)
 
     def map_rect(self, rect):
         sx, sy = self.width()/1120, self.height()/530
@@ -180,6 +301,24 @@ class ControllerGuideMap(QWidget):
         super().resizeEvent(event)
         for card, bounds, _, _ in self.cards:
             card.setGeometry(self.map_rect(bounds).toAlignedRect())
+
+    @staticmethod
+    def nearest_edge(shape, point):
+        closest, distance = shape.boundingRect().center(), float("inf")
+        for polygon in shape.toSubpathPolygons():
+            for index in range(1, len(polygon)):
+                start, end = polygon[index - 1], polygon[index]
+                line = end - start
+                length = QPointF.dotProduct(line, line)
+                if not length:
+                    continue
+                fraction = max(0, min(1, QPointF.dotProduct(point - start, line) / length))
+                candidate = start + line * fraction
+                offset = candidate - point
+                squared = QPointF.dotProduct(offset, offset)
+                if squared < distance:
+                    closest, distance = candidate, squared
+        return closest
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -191,34 +330,35 @@ class ControllerGuideMap(QWidget):
         painter.save()
         painter.translate(origin)
         painter.scale(scale, scale)
-        PadDiagram.draw_pad(painter, self.labels)
+        PadDiagram.draw_pad(painter, self.labels, self.family, self.active_slot)
         painter.restore()
+        transform = QTransform().translate(origin.x(), origin.y()).scale(scale, scale)
+        outlines = {slot: transform.map(PadDiagram.control_shape(slot, self.family)) for slot in PadDiagram.points}
+        exclusion = QPainterPath()
+        stroker = QPainterPathStroker()
+        stroker.setWidth(1.5)
+        for outline in outlines.values():
+            exclusion = exclusion.united(outline).united(stroker.createStroke(outline))
+        clip = QPainterPath()
+        clip.addRect(QRectF(self.rect()))
+        painter.setClipPath(clip.subtracted(exclusion))
         for card, _, side, slot in self.cards:
-            x, y = (104,96) if slot == "dpad" else PadDiagram.points[slot]
-            if slot in (15,16):
-                y -= 8
-            target = origin + QPointF(x*scale, y*scale)
             bounds = QRectF(card.geometry())
             if side in ("left", "right"):
                 source = QPointF(bounds.right() if side == "left" else bounds.left(), bounds.center().y())
                 toward = 1 if side == "left" else -1
-                approach = QPointF(target.x()-toward*15, target.y() - (11 if slot == 2 else 0))
                 bend = QPointF(source.x()+toward*20, source.y())
             else:
                 source = QPointF(bounds.center().x(), bounds.bottom() if side == "top" else bounds.top())
                 toward = 1 if side == "top" else -1
-                approach = QPointF(target.x() - (18 if slot == 6 else 0), target.y()-toward*19)
                 bend = QPointF(source.x(), source.y()+toward*14)
             wire = QPainterPath(source)
             wire.lineTo(bend)
-            wire.lineTo(approach)
-            wire.lineTo(target)
-            painter.setPen(QPen(QColor("#91bddb"), 1.6))
+            wire.lineTo(self.nearest_edge(outlines[slot], bend))
+            active = slot == self.active_slot or slot == "dpad" and self.active_slot in (11, 12, 13, 14)
+            painter.setPen(QPen(QColor("#dcf5ff" if active else "#91bddb"), 3 if active else 1.6))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(wire)
-            painter.setPen(QPen(QColor("#122031"), 1))
-            painter.setBrush(QColor("#b5e7ff"))
-            painter.drawEllipse(target, 3.9, 3.9)
 
 
 class ControllerGuide(QDialog):
@@ -272,6 +412,7 @@ class ControllerGuide(QDialog):
         self.device.setText(name)
         labels = button_labels(pad)
         self.diagram.labels = labels
+        self.diagram.family = controller_family(pad)
         self.diagram.update()
         for slot, (button, action) in self.labels.items():
             if slot in ("left-stick", "right-stick", "dpad"):
@@ -293,9 +434,10 @@ class ControllerGuide(QDialog):
 
 
 class ControllerLayoutDialog(QDialog):
-    def __init__(self, launcher):
-        super().__init__(launcher)
+    def __init__(self, launcher, owner=None):
+        super().__init__(owner or launcher)
         self.setWindowTitle("Controller layout")
+        self.setCursor(launcher.cursor())
         manager = launcher.joystick_manager
         profile = manager.layout
         bounds = launcher.screen().availableGeometry()
@@ -303,123 +445,190 @@ class ControllerLayoutDialog(QDialog):
         self.setStyleSheet("""
             QDialog {background:#10151b;color:#eef4fc}
             QLabel {color:#edf3fb;background:transparent;font: 14px "Segoe UI"}
-            QFrame#device {background:#171e25;border-radius:4px}
+            QFrame#guideCallout {background:#25364a;border:1px solid #4d6782;border-radius:9px}
+            QFrame#guideCallout:hover {border-color:#91bddb}
             QComboBox,QPushButton {background:#202830;color:#edf3fb;border:1px solid #36414b;
                 padding:5px 8px;border-radius:3px}
             QComboBox:focus,QPushButton:focus {border:2px solid #f0f5fb}
             QScrollArea,QScrollArea QWidget#bindings {background:#10151b;border:none}
+            QProgressBar {color:#edf3fb;background:#263546;border:none;border-radius:4px;text-align:center;}
+            QProgressBar::chunk {background:#3679a9;border-radius:4px;}
         """)
         page = QVBoxLayout(self)
         page.setContentsMargins(16,14,16,14)
         heading = QLabel("Controller layout")
         heading.setStyleSheet("font:600 28px 'Segoe UI';")
         page.addWidget(heading)
-        body = QHBoxLayout()
-        page.addLayout(body,1)
-        device = QFrame()
-        device.setObjectName("device")
-        side = QVBoxLayout(device)
-        side.setContentsMargins(12,14,12,14)
-        labels = button_labels(manager.joystick)
-        picture = PadDiagram()
-        picture.labels = labels
-        side.addWidget(picture,3)
-        name = QLabel(manager.joystick.get_name() if manager.joystick else "Xbox-style layout")
-        name.setWordWrap(True)
-        name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        name.setStyleSheet("font:600 18px 'Segoe UI'")
-        side.addWidget(name)
-        side.addSpacing(14)
-        guide = QGridLayout()
-        for row,(control,action) in enumerate((("Left stick","Move pointer"),("Right stick","Scroll"),("D-pad","Move highlight"))):
-            caption = QLabel(control)
-            caption.setStyleSheet("color:#abbac6")
-            guide.addWidget(caption,row,0)
-            guide.addWidget(QLabel(action),row,1)
-        guide.setColumnStretch(1,1)
-        guide.setHorizontalSpacing(18)
-        side.addLayout(guide)
-        body.addWidget(device,4)
-        fields = QWidget()
-        grid = QGridLayout(fields)
-        grid.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
-        grid.setColumnStretch(0,1)
-        grid.setColumnStretch(1,1)
-        body.addWidget(fields,5)
+        self.device_name = QLabel()
+        self.device_name.setStyleSheet("color:#adc4df;font:600 16px 'Segoe UI'")
+        page.addWidget(self.device_name)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        picture = self.diagram = ControllerGuideMap(editable=True)
+        scroll.setWidget(picture)
+        page.addWidget(scroll, 1)
+        tuning = QHBoxLayout()
+        page.addLayout(tuning)
+        speed_column = QVBoxLayout()
+        tuning.addLayout(speed_column, 1)
         speed = QSlider(Qt.Orientation.Horizontal)
         speed.setStyleSheet(SLIDERS)
         speed.setRange(25,250)
         speed.setValue(profile.speed)
         value = QLabel(f"Cursor speed   {speed.value()}%")
         speed.valueChanged.connect(lambda n:value.setText(f"Cursor speed   {n}%"))
-        side.addSpacing(12)
-        side.addWidget(value)
-        side.addWidget(speed)
-        combos = {}
-        from PyQt6.QtCore import QObject, QEvent
+        speed_column.addWidget(value)
+        speed_column.addWidget(speed)
+        deadzones = []
+        drift_labels = []
+        for label, initial in (("Left stick deadzone", profile.left_deadzone),
+                               ("Right stick deadzone", profile.right_deadzone)):
+            drift = QLabel()
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(0, 65)
+            slider.setValue(initial)
+            slider.setStyleSheet(SLIDERS)
+            slider.setAccessibleName(label)
+            column = QVBoxLayout()
+            column.addWidget(drift)
+            column.addWidget(slider)
+            output = QProgressBar()
+            output.setRange(0, 100)
+            output.setFixedHeight(17)
+            output.setAccessibleName(label + " filtered input")
+            column.addWidget(output)
+            tuning.addLayout(column, 1)
+            deadzones.append(slider)
+            drift_labels.append((label, drift, output))
+
+        def preview_deadzones():
+            return tuple(slider.value() for slider in deadzones)
+
+        self.preview_deadzones = preview_deadzones
+
+        def show_input():
+            from math import hypot
+            from .joystick_manager import adjusted_stick, stick_axes
+            pad, mapped = manager.joystick, manager.mapped_pad
+            for index, (slider, (label, readout, output)) in enumerate(zip(deadzones, drift_labels)):
+                zone = slider.value()
+                readout.setText(f"{label}   {zone}%")
+                try:
+                    if pad or mapped:
+                        axes = stick_axes(pad, mapped, 2 * index)
+                        raw = min(1, hypot(*axes))
+                        filtered = hypot(*adjusted_stick(*axes, zone))
+                        output.setValue(round(100 * filtered))
+                        state = "Filtered %p%" if filtered else "Inside deadzone"
+                        output.setFormat(f"Raw {round(100 * raw)}%   ·   {state}")
+                        continue
+                except RuntimeError:
+                    pass
+                output.setValue(0)
+                output.setFormat("Connect a controller to test")
+
+        meter = QTimer(self)
+        meter.timeout.connect(show_input)
+        meter.start(100)
+        show_input()
+        combos = self.combos = {}
+        from PyQt6.QtCore import QObject
+
         class BindingFocus(QObject):
             def eventFilter(self, obj, event):
-                if event.type() == QEvent.Type.KeyPress and not obj.view().isVisible():
-                    if event.key() in (Qt.Key.Key_Up,Qt.Key.Key_Down,Qt.Key.Key_Left,Qt.Key.Key_Right):
-                        controls = list(combos.values())
-                        index = controls.index(obj)
-                        rows = (len(controls)+1)//2
-                        delta = {Qt.Key.Key_Up:-1, Qt.Key.Key_Down:1,
-                                 Qt.Key.Key_Left:-rows, Qt.Key.Key_Right:rows}[event.key()]
-                        next_index = index + delta
-                        if 0 <= next_index < len(controls):
-                            controls[next_index].setFocus()
-                        elif next_index < 0:
-                            speed.setFocus()
-                        else:
-                            footer.button(QDialogButtonBox.StandardButton.Apply).setFocus()
-                        return True
-                if event.type() in (QEvent.Type.FocusIn, QEvent.Type.Enter):
-                    picture.slot = 0 if obj.property("slot") == 17 else obj.property("slot")
-                    picture.update()
-                return False
+                directions = {Qt.Key.Key_Left: (-1, 0), Qt.Key.Key_Right: (1, 0),
+                              Qt.Key.Key_Up: (0, -1), Qt.Key.Key_Down: (0, 1)}
+                if event.type() != QEvent.Type.KeyPress or event.key() not in directions or obj.dropdown:
+                    return False
+                dx, dy = directions[event.key()]
+                origin = obj.mapTo(picture, obj.rect().center())
+                nearby = []
+                for combo in combos.values():
+                    point = combo.mapTo(picture, combo.rect().center()) - origin
+                    ahead = dx * point.x() + dy * point.y()
+                    sideways = abs(dy * point.x() - dx * point.y())
+                    if ahead > 0 and ahead >= sideways / 3:
+                        nearby.append((ahead + sideways * 2, combo))
+                if nearby:
+                    target = min(nearby, key=lambda candidate: candidate[0])[1]
+                    target.setFocus()
+                    scroll.ensureWidgetVisible(target, 12, 12)
+                elif dy > 0:
+                    speed.setFocus()
+                return True
+
         self.binding_focus = BindingFocus(self)
-        for slot, (label, default) in CONTROLS.items():
-            label = labels[slot]
-            combo = QComboBox()
+        for slot in CONTROLS:
+            _, combo = picture.buttons[slot]
             for action, description in ACTIONS.items():
-                combo.addItem(description,action)
+                combo.addItem(description, action)
             combo.setCurrentIndex(combo.findData(profile.bindings[slot]))
-            combo.setProperty("slot",slot)
+            combo.setMinimumContentsLength(8)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.installEventFilter(self.binding_focus)
-            combo.setAccessibleName(label)
-            field = QVBoxLayout()
-            field.setSpacing(3)
-            badge = QLabel()
-            badge.setPixmap(glyph(label))
-            badge.setAccessibleName(label)
-            field.addWidget(badge)
-            field.addWidget(combo)
-            index = len(combos)
-            rows = (len(CONTROLS)+1)//2
-            grid.addLayout(field,index % rows,index // rows)
             combos[slot] = combo
-        recovery = QLabel(f"Hold {labels[4]} + {labels[6]} for 3 seconds to restore the default controller layout.")
+        recovery = QLabel()
+        device_snapshot = None
+
+        def refresh_device():
+            nonlocal device_snapshot
+            pad = manager.joystick
+            name = pad.get_name() if pad else "Xbox-style layout"
+            family = controller_family(pad)
+            if (name, family) == device_snapshot:
+                return
+            device_snapshot = (name, family)
+            picture.family = family
+            picture.labels = labels = button_labels(pad)
+            self.device_name.setText(name)
+            for slot, (badge, action) in picture.buttons.items():
+                label = labels.get(slot)
+                if label:
+                    badge.setPixmap(glyph(label))
+                    badge.setAccessibleName(label)
+                    badge.setToolTip(label)
+                    action.setAccessibleName(label)
+                else:
+                    label, meaning = {"left-stick": ("L stick", "Move pointer"), "right-stick": ("R stick", "Scroll"),
+                                      "dpad": ("D-pad", "Move selection"),
+                                      "guide": ("Hold " + labels[6], "Controller guide")}[slot]
+                    badge.setPixmap(glyph(label))
+                    badge.setAccessibleName(label)
+                    action.setText(meaning)
+            modifier = "Menu" if family == "xbox" else labels[6]
+            recovery.setText(f"Hold {labels[4]} + {modifier} for 3 seconds to restore the default controller layout.")
+            picture.update()
+
+        meter.timeout.connect(refresh_device)
+        refresh_device()
         recovery.setWordWrap(True)
         recovery.setStyleSheet("color:#acbed1")
         page.addWidget(recovery)
-        footer = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Apply)
+        footer = QDialogButtonBox(QDialogButtonBox.StandardButton.Close | QDialogButtonBox.StandardButton.Apply)
+        tester = footer.addButton("Test controller", QDialogButtonBox.ButtonRole.ActionRole)
+        tester.clicked.connect(lambda: ControllerInputDialog(self, manager, self.preview_deadzones()).open())
         reset = footer.addButton("Restore defaults",QDialogButtonBox.ButtonRole.ResetRole)
+        saved_status = QLabel()
+        page.addWidget(saved_status)
         def defaults():
             speed.setValue(100)
+            for slider, default in zip(deadzones, profile.DEFAULT_DEADZONES):
+                slider.setValue(default)
             for slot, combo in combos.items():
                 combo.setCurrentIndex(combo.findData(CONTROLS[slot][1]))
         def apply():
             from PyQt6.QtWidgets import QMessageBox
             old_speed, old_bindings = profile.speed, profile.bindings
+            old_deadzones = (profile.left_deadzone, profile.right_deadzone)
+            candidate_deadzones = tuple(slider.value() for slider in deadzones)
             candidate = {slot:c.currentData() for slot,c in combos.items()}
             profile.speed, profile.bindings = speed.value(), candidate
+            profile.left_deadzone, profile.right_deadzone = candidate_deadzones
             prompt = QMessageBox(self)
+            prompt.setCursor(self.cursor())
             self.trial = prompt
             prompt.setWindowTitle("Test controller layout")
-            keep = prompt.addButton("Keep layout", QMessageBox.ButtonRole.AcceptRole)
+            keep = prompt.addButton("Confirm changes?", QMessageBox.ButtonRole.AcceptRole)
             undo = prompt.addButton("Revert", QMessageBox.ButtonRole.RejectRole)
             prompt.setDefaultButton(keep)
             prompt.setEscapeButton(undo)
@@ -431,20 +640,24 @@ class ControllerLayoutDialog(QDialog):
                 if remaining <= 0:
                     prompt.reject()
                 else:
-                    prompt.setText(f"Keep this controller layout? Reverting in {remaining} seconds.")
+                    prompt.setText(f"Test the layout. Changes revert in {remaining} seconds.")
             def finish():
                 timer.stop()
                 self.trial = None
                 profile.speed, profile.bindings = old_speed, old_bindings
+                profile.left_deadzone, profile.right_deadzone = old_deadzones
                 if prompt.clickedButton() is keep:
                     try:
-                        profile.save(speed.value(), candidate)
+                        profile.save(speed.value(), candidate, candidate_deadzones)
                     except OSError as exc:
                         QMessageBox.warning(self, "Save controller layout", str(exc))
                     else:
-                        self.accept()
+                        saved_status.setText("Controller layout saved")
+                        footer.button(QDialogButtonBox.StandardButton.Apply).setFocus()
                 else:
                     speed.setValue(old_speed)
+                    for slider, previous in zip(deadzones, old_deadzones):
+                        slider.setValue(previous)
                     for slot,combo in combos.items():
                         combo.setCurrentIndex(combo.findData(old_bindings[slot]))
                 prompt.deleteLater()
@@ -461,17 +674,144 @@ class ControllerLayoutDialog(QDialog):
         class EndFocus(QObject):
             def eventFilter(self, obj, event):
                 if event.type() == QEvent.Type.KeyPress:
-                    if obj is speed and event.key() == Qt.Key.Key_Down:
-                        next(iter(combos.values())).setFocus()
+                    sliders = [speed, *deadzones]
+                    if obj in sliders and event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                        offset = -1 if event.key() == Qt.Key.Key_Up else 1
+                        index = max(0, sliders.index(obj) + offset)
+                        (sliders[index] if index < len(sliders) else next(iter(combos.values()))).setFocus()
                         return True
-                    if obj is not speed and event.key() == Qt.Key.Key_Up:
+                    if obj not in sliders and event.key() == Qt.Key.Key_Up:
                         list(combos.values())[-1].setFocus()
                         return True
                 return False
         self.end_focus = EndFocus(self)
-        for control in [speed, *footer.buttons()]:
+        for control in [speed, *deadzones, *footer.buttons()]:
             control.installEventFilter(self.end_focus)
         next(iter(combos.values())).setFocus()
+
+
+class StickTest(QWidget):
+    def __init__(self, deadzone):
+        super().__init__()
+        self.deadzone = deadzone
+        self.raw = (0, 0)
+        self.filtered = (0, 0)
+        self.setMinimumSize(150, 150)
+
+    def paintEvent(self, event):
+        from math import hypot
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        center = QRectF(self.rect()).center()
+        radius = min(self.width(), self.height()) / 2 - 12
+        painter.setPen(QPen(QColor("#59728a"), 1.5))
+        painter.setBrush(QColor("#142434"))
+        painter.drawEllipse(center, radius, radius)
+        zone = radius * self.deadzone / 100
+        if zone:
+            painter.setBrush(QColor("#304b63"))
+            painter.drawEllipse(center, zone, zone)
+        x, y = self.raw
+        magnitude = max(1, hypot(x, y))
+        painter.setPen(QPen(QColor("#ffffff"), 2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(center + QPointF(x, y) * (radius / magnitude), 7, 7)
+        x, y = self.filtered
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#6bdbff"))
+        painter.drawEllipse(center + QPointF(x, y) * radius, 4, 4)
+
+
+class ControllerInputDialog(QDialog):
+    def __init__(self, parent, manager, deadzones=None):
+        super().__init__(parent)
+        self.setWindowTitle("Controller input test")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setProperty("controllerInputTest", True)
+        self.setCursor(manager.parent.cursor())
+        self.resize(570, 500)
+        self.manager = manager
+        self.device = None
+        self.exit_hold = QElapsedTimer()
+        layout = QVBoxLayout(self)
+        self.name = QLabel("Connect a controller to test")
+        self.name.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.name)
+        layout.addWidget(QLabel("White ring · raw stick   •   Blue dot · filtered stick"))
+        row = QHBoxLayout()
+        layout.addLayout(row, 1)
+        self.sticks = []
+        zones = deadzones if deadzones is not None else (manager.layout.left_deadzone, manager.layout.right_deadzone)
+        for name, zone in zip(("Left stick", "Right stick"), zones):
+            column = QVBoxLayout()
+            row.addLayout(column, 1)
+            column.addWidget(QLabel(f"{name} · {zone}% deadzone"))
+            stick = StickTest(zone)
+            readout = QLabel("Raw 0% · Filtered 0%")
+            column.addWidget(stick, 1)
+            column.addWidget(readout)
+            self.sticks.append((stick, readout))
+        grid = QGridLayout()
+        layout.addLayout(grid)
+        self.buttons = {}
+        for index, slot in enumerate(slot for slot in CONTROLS if slot != 17):
+            label = QLabel()
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setMinimumHeight(27)
+            grid.addWidget(label, index // 7, index % 7)
+            self.buttons[slot] = label
+        self.hint = QLabel()
+        layout.addWidget(self.hint)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.timeout.connect(self.refresh_device)
+        self.refresh_timer.start(200)
+        self.refresh_device()
+
+    def refresh_device(self):
+        pad = self.manager.joystick
+        if pad is self.device and self.buttons[0].text():
+            return
+        self.device = pad
+        labels = button_labels(pad)
+        family = {"xbox": "Xbox-style", "playstation": "PlayStation", "nintendo": "Nintendo"}
+        self.name.setText(f"{pad.get_name()} · {family[controller_family(pad)]}" if pad else "Connect a controller to test")
+        self.hint.setText(f"Hold {labels[1]} to close, or press Esc.")
+        for slot, label in self.buttons.items():
+            label.setText(labels[slot])
+            label.setStyleSheet("background: #253347; border-radius: 6px;")
+        if not pad:
+            for stick, readout in self.sticks:
+                stick.raw = stick.filtered = (0, 0)
+                stick.update()
+                readout.setText("Raw 0% · Filtered 0%")
+        self.pressed = set()
+        self.exit_hold.invalidate()
+
+    def sample(self, axes, pressed):
+        from math import hypot
+        from .joystick_manager import adjusted_stick
+        self.refresh_device()
+        for (stick, readout), raw in zip(self.sticks, axes):
+            filtered = adjusted_stick(*raw, stick.deadzone)
+            if (raw, filtered) != (stick.raw, stick.filtered):
+                stick.raw, stick.filtered = raw, filtered
+                stick.update()
+                readout.setText(f"Raw {min(100, round(hypot(*raw) * 100))}% · Filtered {round(hypot(*filtered) * 100)}%")
+        for slot in pressed ^ self.pressed:
+            if slot in self.buttons:
+                self.buttons[slot].setStyleSheet(
+                    "background: #32688d; border: 1px solid #85dcff; border-radius: 6px;"
+                    if slot in pressed else "background: #253347; border-radius: 6px;")
+        self.pressed = pressed
+        if 1 not in pressed:
+            self.exit_hold.invalidate()
+        elif not self.exit_hold.isValid():
+            self.exit_hold.start()
+        elif self.exit_hold.elapsed() >= 850:
+            self.reject()
 
 
 # Physical SDL slots serve as typing shortcuts only while the keyboard is visible.
@@ -513,30 +853,6 @@ class KeyboardKey(QPushButton):
 class ControllerKeyboard(QWidget):
     """A non-activating tool window keeps the caret in the original editor."""
     SUGGESTION_KEYS = ("Suggestion 1", "Suggestion 2", "Suggestion 3")
-    COMMON_WORDS = """
-        about above across actually add after again against almost along already also always
-        american among another answer anyone anything anywhere around ask away back because
-        become before begin behind believe below best better between both bring build business
-        called can cannot care change check children city close come company could country
-        course day decide different does doing done down during early earth easy enough even
-        evening every everyone everything family favorite feel find first follow friend from
-        game general get give going good great group guess happen have having help here high
-        home hope house however idea important information inside into just keep kind know
-        large last later learn leave left less level life like likely line little live local
-        long look love made main make many maybe mean might minute money month more morning
-        most move much music name near need never next night nothing number often once only
-        open order other outside over own page part people perhaps place play please point
-        possible pretty problem put question quick read ready real really remember right room
-        run same save school second seem see show side simple since small some somebody
-        someone something sometimes soon sound start state stay still stop story street such
-        sure take talk tell than thank thanks that their them then there these they thing
-        think those though through time today together tomorrow too toward try turn under
-        understand until upon using very video view wait want watch water way week well went
-        were what when where whether which while whole why will with without word work world
-        would write year yes yesterday young your yourself hello goodbye welcome appreciate
-        confirm email account address password channel search movie series season episode
-        subtitles settings background controller keyboard computer website download language
-    """.split()
     ROWS = (
         (*SUGGESTION_KEYS, "Numpad", "Move", "Size", "Close"),
         (chr(96), *"1234567890-=", "Backspace"),
@@ -561,7 +877,10 @@ class ControllerKeyboard(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.room, self.target, self.native = room, target, native
         self.row, self.column = 1, 0
-        self.native_prefix = ""
+        from .keyboard_prediction import lookup
+        self.prediction = lookup(room.assets / "prediction")
+        self.native_prefix = None
+        self.retain_text_focus = False
         self.suggested = []
         titles = [record.get("title", "") for record in room.history]
         titles.extend(title for entries in room.watchlists.lists.values() for title in entries.values())
@@ -759,35 +1078,35 @@ class ControllerKeyboard(QWidget):
 
     def suggestion_prefix(self):
         from PyQt6 import sip
-        from PyQt6.QtWidgets import QLineEdit
+        from PyQt6.QtWidgets import QLineEdit, QPlainTextEdit, QTextEdit
         if self.native:
             return self.native_prefix
-        if (not sip.isdeleted(self.target) and isinstance(self.target, QLineEdit)
-                and self.target.echoMode() == QLineEdit.EchoMode.Normal and not self.target.hasSelectedText()):
-            return self.target.text()[:self.target.cursorPosition()]
-        return ""
+        if sip.isdeleted(self.target):
+            return None
+        if isinstance(self.target, QLineEdit):
+            if self.target.echoMode() == QLineEdit.EchoMode.Normal and not self.target.hasSelectedText():
+                return self.target.text()[:self.target.cursorPosition()]
+        elif isinstance(self.target, (QPlainTextEdit, QTextEdit)):
+            cursor = self.target.textCursor()
+            if not cursor.hasSelection():
+                return self.target.toPlainText()[:cursor.position()]
+        return None
 
     def refresh_suggestions(self):
+        from .keyboard_prediction import suggestions
         prefix = self.suggestion_prefix()
-        if getattr(self, "last_suggestion_prefix", None) == prefix:
+        ready = self.prediction.done()
+        state = prefix, ready
+        if getattr(self, "last_suggestion_state", None) == state:
             return
-        self.last_suggestion_prefix = prefix
-        self.suggested = []
-        if len(prefix.strip()) >= 2 and not prefix.endswith(" "):
-            import re
-            match = re.search(r"[A-Za-z']+$", prefix)
-            terms = tuple(dict.fromkeys((prefix.lstrip(), match[0]))) if match else (prefix.lstrip(),)
-            titles = [(word, word[len(term):]) for term in terms for word in self.suggestion_words
-                      if len(word) > len(term) and word.casefold().startswith(term.casefold())]
-            words = [(word, word[len(match[0]):]) for word in self.COMMON_WORDS
-                     if match and len(word) > len(match[0]) and word.startswith(match[0].lower())]
-            seen = set()
-            for word, suffix in (*titles[:2], *words, *titles[2:]):
-                if word.casefold() not in seen:
-                    self.suggested.append((word, suffix))
-                    seen.add(word.casefold())
-                    if len(self.suggested) == len(self.SUGGESTION_KEYS):
-                        break
+        self.last_suggestion_state = state
+        model = None
+        if ready:
+            try:
+                model = self.prediction.result()
+            except (ValueError, OSError):
+                pass
+        self.suggested = suggestions(prefix, self.suggestion_words, model, len(self.SUGGESTION_KEYS))
         for index, button in enumerate(self.rows[0][:len(self.SUGGESTION_KEYS)]):
             value = self.suggested[index][0] if index < len(self.suggested) else ""
             text = button.fontMetrics().elidedText(value, Qt.TextElideMode.ElideRight, max(15, button.width()-10))
@@ -901,7 +1220,11 @@ class ControllerKeyboard(QWidget):
         self.backspace_holds.clear()
         self.backspace_timer.stop()
         super().closeEvent(event)
-        if self.target is getattr(self.room,"search",None) and self.target.text().strip():
+        if self.native:
+            from PyQt6 import sip
+            if not sip.isdeleted(self.target):
+                self.target.command(9, "window.__channelroomSuggestions?.(false)")
+        if not self.retain_text_focus and self.target is getattr(self.room,"search",None) and self.target.text().strip():
             QTimer.singleShot(0,self.room.focus_search_results)
 
     def hold_backspace(self, source, pressed):
