@@ -183,6 +183,24 @@ class Watchlists(QWidget):
         row.insertWidget(3,self.query)
         room.button(row,"Import",self.import_lists)
         room.button(row,"Export",self.export_lists)
+        self.undo_change = None
+        self.undo_bar = QWidget()
+        undo_row = QHBoxLayout(self.undo_bar)
+        undo_row.setContentsMargins(0, 0, 0, 0)
+        self.undo_message = QLabel()
+        self.undo_message.setTextFormat(Qt.TextFormat.PlainText)
+        self.undo_message.setWordWrap(True)
+        undo_row.addWidget(self.undo_message, 1)
+        self.undo_button = room.button(undo_row, "Undo", self.undo_last_change)
+        self.undo_button.setToolTip("Use D-pad Up, then Select, or press Ctrl+Z.")
+        self.undo_timer = QTimer(self)
+        self.undo_timer.setSingleShot(True)
+        self.undo_timer.timeout.connect(self.clear_undo)
+        shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
+        shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        shortcut.activated.connect(self.undo_last_change)
+        self.undo_bar.hide()
+        layout.addWidget(self.undo_bar)
         self.query.textChanged.connect(self.filter_rows)
         self.row_filters = {}
         self.scroll = QScrollArea()
@@ -210,6 +228,61 @@ class Watchlists(QWidget):
         tmp = self.file.with_suffix(".tmp")
         tmp.write_text(json.dumps(lists,ensure_ascii=False),encoding="utf-8")
         tmp.replace(self.file)
+
+    def clear_undo(self):
+        self.undo_change = None
+        if self.undo_button.hasFocus():
+            self.query.setFocus()
+        self.undo_bar.hide()
+
+    def commit_list_change(self, updated, affected, description):
+        def snapshot(lists):
+            return {name: tuple(lists[name].items()) if name in lists else None for name in affected}
+
+        before, after = snapshot(self.lists), snapshot(updated)
+        if before == after:
+            return False
+        try:
+            self.write_lists(updated)
+        except OSError as error:
+            QMessageBox.warning(self, "Could not save lists", str(error))
+            return False
+        self.undo_change = tuple(self.lists), before, after
+        self.lists = updated
+        self.refresh()
+        self.undo_message.setText(description)
+        self.undo_button.show()
+        self.undo_bar.show()
+        self.undo_timer.start(10000)
+        return True
+
+    def undo_last_change(self):
+        if self.undo_change is None or not self.isVisible():
+            return
+        order, before, after = self.undo_change
+        current = {name: tuple(self.lists[name].items()) if name in self.lists else None for name in after}
+        if current != after:
+            self.undo_change = None
+            self.undo_button.hide()
+            self.undo_message.setText("The list changed again. Your latest changes are saved.")
+            self.undo_timer.start(3200)
+            return
+        restored = dict(self.lists)
+        for name, entries in before.items():
+            if entries is None:
+                restored.pop(name, None)
+            else:
+                restored[name] = dict(entries)
+        restored = {name: restored[name] for name in dict.fromkeys((*order, *restored)) if name in restored}
+        try:
+            self.write_lists(restored)
+        except OSError as error:
+            QMessageBox.warning(self, "Could not undo list change", str(error))
+            return
+        self.lists = restored
+        self.undo_timer.stop()
+        self.clear_undo()
+        self.refresh()
 
     def export_lists(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export lists", "Channelroom lists.json", "JSON files (*.json)")
@@ -626,7 +699,10 @@ class Watchlists(QWidget):
                                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                         QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                     return
-                del self.lists[name]
+                updated = dict(self.lists)
+                del updated[name]
+                self.commit_list_change(updated, (name,), f"Deleted “{name}”")
+                return
             else:
                 if choice == backup:
                     self.room.try_provider(url,entries[url])
@@ -635,9 +711,14 @@ class Watchlists(QWidget):
                     self.move_to_list(name, url)
                     return
                 if choice == remove:
-                    del entries[url]
+                    updated = {**self.lists, name: dict(entries)}
+                    title_text = updated[name].pop(url)
+                    self.commit_list_change(updated, (name,), f"Removed “{title_text}” from “{name}”")
+                    return
                 elif choice == first:
-                    self.lists[name] = {url:entries[url], **entries}
+                    updated = {**self.lists, name: {url: entries[url], **entries}}
+                    self.commit_list_change(updated, (name,), f"Moved “{entries[url]}” to the front")
+                    return
                 elif choice == title:
                     new,ok = QInputDialog.getText(self,"Rename title","Title",text=entries[url])
                     if not ok or not new.strip():
@@ -670,14 +751,10 @@ class Watchlists(QWidget):
         if target not in self.lists or target == name or url not in self.lists.get(name, {}):
             return
         updated = {**self.lists, name: dict(self.lists[name]), target: dict(self.lists[target])}
-        updated[target].setdefault(url, updated[name].pop(url))
-        try:
-            self.write_lists(updated)
-        except OSError as error:
-            QMessageBox.warning(self, "Could not move title", str(error))
+        title = updated[name].pop(url)
+        updated[target].setdefault(url, title)
+        if not self.commit_list_change(updated, (name, target), f"Moved “{title}” to “{target}”"):
             return
-        self.lists = updated
-        self.refresh()
         grid = self.rows[target]
         for index in range(grid.count()):
             item = grid.item(index)

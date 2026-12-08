@@ -13,10 +13,10 @@ from pathlib import Path
 from .channelroom_release import ReleaseCheck, preferences, TUNING, complete_config
 from .smooth_scroll import SmoothScroll
 from .control_theme import SLIDERS
-from PyQt6.QtCore import QVariantAnimation, QEasingCurve, QObject, QPoint, Qt, QSize, QElapsedTimer, QTimer, QThreadPool, QUrl, QUrlQuery, pyqtSignal
-from PyQt6.QtGui import QImage, QLinearGradient, QFont, QFontDatabase, QPainter,QPixmap,QColor,QCursor,QIcon, QShortcut, QKeySequence, QKeyEvent
+from PyQt6.QtCore import QVariantAnimation, QEasingCurve, QObject, QPoint, QRectF, Qt, QSize, QElapsedTimer, QTimer, QThreadPool, QUrl, QUrlQuery, pyqtSignal
+from PyQt6.QtGui import QImage, QLinearGradient, QFont, QFontDatabase, QPainter,QPixmap,QColor,QCursor,QIcon, QShortcut, QKeySequence, QKeyEvent, QPainterPath, QTextLayout, QTextOption
 from PyQt6.QtWidgets import (QWidget,QGridLayout,QVBoxLayout,QHBoxLayout,QStackedWidget,QLabel,QPushButton,
-                             QLineEdit,QListWidget,QListWidgetItem,QListView,QAbstractItemView,QComboBox,QSlider,QInputDialog,QMessageBox,QMenu,QApplication,QProgressBar,QFrame,QScrollArea,QGraphicsDropShadowEffect)
+                             QLineEdit,QListWidget,QListWidgetItem,QListView,QAbstractItemView,QComboBox,QSlider,QInputDialog,QMessageBox,QMenu,QApplication,QProgressBar,QFrame,QScrollArea,QGraphicsDropShadowEffect,QSizePolicy)
 from .control_theme import CONTROLS, MENU
 from . import streaming, provider_backup
 from .grid_card import GridCard
@@ -90,6 +90,76 @@ def watching_keys(mark):
         if normalized and normalized.replace(" ", "") not in (host.split(".")[0], re.sub(r"[^\w]", "", host)):
             keys.add((host, "title", normalized))
     return keys
+
+
+def watching_title(address, title, catalog=""):
+    title = " ".join((title or "").split())
+    marker = provider_backup.EPISODE_SUFFIX.search(provider_backup.without_release_year(title))
+    coordinates = None
+    for url in (address, catalog):
+        if not isinstance(url, str) or not url:
+            continue
+        try:
+            coordinates = provider_backup.episode_coordinates(url, title)
+        except ValueError:
+            continue
+        if coordinates:
+            break
+    if coordinates:
+        season, episode = coordinates
+        return provider_backup.search_title(title), f"Season {season} · Episode {episode}"
+    if marker and marker.start() > 0:
+        season = re.search(r"(?:season[\s.]*|s)(\d+)", marker[0], re.I)
+        episode = re.search(r"(?:episode|ep|e)[\s.]*(\d+)", marker[0], re.I)
+        parts = [f"{name} {int(match[1])}" for name, match in (("Season", season), ("Episode", episode)) if match]
+        if parts:
+            return provider_backup.search_title(title), " · ".join(parts)
+    return title, ""
+
+
+class ResumeArtwork(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.setMinimumHeight(1)
+        self.source = None
+        self.pixmap = QPixmap()
+        self.contain = False
+
+    def set_artwork(self, path, contain):
+        try:
+            stamp = path.stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        source = (path, stamp, contain)
+        if source != self.source:
+            self.source = source
+            self.contain = contain
+            self.pixmap = QPixmap(str(path))
+            self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        target = QRectF(self.rect())
+        clip = QPainterPath()
+        clip.addRoundedRect(target, 7, 7)
+        painter.setClipPath(clip)
+        painter.fillRect(target, QColor("#101d2e"))
+        image = self.pixmap
+        if image.isNull() or target.isEmpty():
+            return
+        source = QRectF(image.rect())
+        if self.contain:
+            size = image.size().scaled(self.size() * .82, Qt.AspectRatioMode.KeepAspectRatio)
+            center = target.center()
+            target.setSize(QRectF(0, 0, size.width(), size.height()).size())
+            target.moveCenter(center)
+        else:
+            size = self.size().scaled(image.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            source = QRectF(0, 0, size.width(), size.height())
+            source.moveCenter(QRectF(image.rect()).center())
+        painter.drawPixmap(target, image, source)
 
 
 def unique_history(entries):
@@ -751,6 +821,7 @@ class Room(QWidget):
         self.backdrop_leave.setInterval(self.tuning["backdrop_leave_delay_ms"])
         self.backdrop_leave.timeout.connect(self.clear_backdrop)
         self.cards = []
+        self.resume_providers = {}
         self.resume = self.make_resume_card()
         self.update_resume()
         self.favorites_section = QFrame()
@@ -871,6 +942,11 @@ class Room(QWidget):
     def set_tile_glow(self, enabled):
         for view in (self.grid,self.shelf):
             view.itemDelegate().set_glow(enabled)
+        for card in self.cards:
+            card.setProperty("tileGlow", enabled)
+            card.style().unpolish(card)
+            card.style().polish(card)
+            card.update()
 
     def update_control_hints(self):
         from .controller_layout import button_labels
@@ -1041,6 +1117,8 @@ class Room(QWidget):
             sip.delete(self.profile)
 
     def close_browser(self):
+        if getattr(self.notice_box, "recovery_buttons", None):
+            self.dismiss_notice()
         self.provider_chain_title = ""
         self.provider_chain_episode = None
         self.provider_episode_hint = None
@@ -1103,6 +1181,8 @@ class Room(QWidget):
         current = self.stack.currentWidget()
         previous = getattr(self, "previous_playback_page", None)
         self.previous_playback_page = current
+        if current is not getattr(self, "browser_panel", None) and getattr(getattr(self, "notice_box", None), "recovery_buttons", None):
+            self.dismiss_notice()
         lists = getattr(self, "watchlists", None)
         if lists and current is lists and previous is not lists:
             self.pause_playback_for_lists(previous)
@@ -1246,6 +1326,55 @@ class Room(QWidget):
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(12)
+        screen = self.launcher.screen()
+        bounds = screen.availableGeometry()
+        dialog.resize(min(760, bounds.width() - 32), min(660, bounds.height() - 56))
+        display_details = QLabel()
+        display_details.setObjectName("tvDisplayDetails")
+        display_details.setWordWrap(True)
+        layout.addWidget(display_details)
+        preview = QLabel()
+        preview.setObjectName("tvHomePreview")
+        preview.setAccessibleName("Home layout preview")
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setMinimumHeight(min(160, max(70, bounds.height() // 5)))
+        from PyQt6.QtWidgets import QSizePolicy
+        preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        layout.addWidget(preview, 1)
+        snapshot = QPixmap()
+        displayed = None
+        rendered = None
+
+        def refresh_preview():
+            nonlocal snapshot, displayed, rendered
+            screen = self.launcher.screen()
+            size = screen.geometry().size() * screen.devicePixelRatio()
+            scale = round(screen.devicePixelRatio() * 100)
+            display_details.setText(f"{screen.name()} · {size.width()} × {size.height()} · {scale}% scaling")
+            stamp = (screen, self.library_page.size(), self.shelf_extra, self.display_frame.ratio,
+                     self.history_tile_size.value(), self.favorite_tile_size.value(), self.size_slider.value())
+            if snapshot.isNull() or displayed != stamp:
+                snapshot = self.library_page.grab()
+                displayed = stamp
+            pixels = preview.size() * preview.devicePixelRatioF()
+            key = (snapshot.cacheKey(), pixels, preview.devicePixelRatioF())
+            if not snapshot.isNull() and key != rendered:
+                image = snapshot.scaled(pixels, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                image.setDevicePixelRatio(preview.devicePixelRatioF())
+                preview.setPixmap(image)
+                rendered = key
+
+        def reset_shelves():
+            self.shelf_extra = 0
+            self.fit_grid(preview_home=True)
+            self.save()
+            refresh_preview()
+            feedback.setText("Shelf heights reset")
+
+        refresh_timer = QTimer(dialog)
+        refresh_timer.setInterval(350)
+        refresh_timer.timeout.connect(refresh_preview)
+        dialog.finished.connect(refresh_timer.stop)
         manager = self.launcher.joystick_manager
         pad = manager.joystick
         label = QLabel(f"Controller connected · Hold {button_labels(pad)[6]} for bindings" if pad
@@ -1256,10 +1385,16 @@ class Room(QWidget):
         self.button(layout, "Customize controller", lambda: self.launcher.settings_menu.open_controller_layout(dialog))
         if sys.platform == "win32":
             self.button(layout, "Windows On-Screen Keyboard", self.open_windows_keyboard)
+        self.button(layout, "Reset shelf heights", reset_shelves)
+        feedback = QLabel()
+        feedback.setObjectName("tvSetupFeedback")
+        layout.addWidget(feedback)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         dialog.open()
+        refresh_preview()
+        refresh_timer.start()
         keybinds.setFocus()
 
     def open_windows_keyboard(self):
@@ -1309,6 +1444,13 @@ class Room(QWidget):
         for url,name in self.custom.items():
             key=streaming.PREFIX+url
             self.apps.setdefault(key,dict(path=key,name=name,category="My websites",icon=""))
+        self.resume_providers.clear()
+        for key, app in self.apps.items():
+            if key.startswith(streaming.PREFIX):
+                url = QUrl(key.removeprefix(streaming.PREFIX))
+                host = url.host().lower().removeprefix("www.")
+                if host and (host not in self.resume_providers or url.path() in ("", "/") and not url.hasQuery()):
+                    self.resume_providers[host] = app["name"]
         for key, category in self.category_overrides.items():
             if key in self.apps:
                 self.apps[key] = dict(self.apps[key], category=category, sections=())
@@ -1552,7 +1694,7 @@ class Room(QWidget):
 
     def resize_library_shelves(self, delta):
         if self.shelf_drag_origin is None:
-            self.shelf_drag_origin = self.shelf_extra
+            self.shelf_drag_origin = getattr(self, "visible_shelf_offset", self.shelf_extra)
         size = max(-260, min(300, self.shelf_drag_origin + delta))
         if size != self.shelf_extra:
             self.shelf_extra = size
@@ -1578,8 +1720,8 @@ class Room(QWidget):
             self.home_clock.setText("   ".join(part for part in parts if part))
             self.home_clock.setVisible(bool(self.home_clock.text()))
 
-    def fit_grid(self):
-        if self.library_page.isVisible():
+    def fit_grid(self, preview_home=False):
+        if preview_home or self.library_page.isVisible():
             has_featured = not self.resume_section.isHidden() or not self.shelf.isHidden()
             self.featured_column.setVisible(has_featured)
             page_width = self.library_page.width()
@@ -1612,21 +1754,29 @@ class Room(QWidget):
                                  max(132, int(history_width - 36)))
             self.shelf.setGridSize(QSize(sw,int(sw*.54)))
             self.shelf.setFixedHeight(int(sw*.54)*rows + 4 + self.shelf.horizontalScrollBar().sizeHint().height() + 2*self.shelf.frameWidth())
-            self.history_card_size = QSize(featured_width, max(132, round(featured_width * .47) + 45))
+            self.history_card_size = QSize(featured_width, max(162, round(featured_width * .53) + 74))
             self.update_resume()
             heights = []
-            for section, content_height in ((self.resume_section, self.history_card_size.height() + 16),
-                                             (self.favorites_section, self.shelf.height())):
+            # Allow for the scrollbar and the styled viewport edges.
+            history_bar = self.history_scroll.horizontalScrollBar().sizeHint().height() + 6
+            favorite_bar = self.shelf.horizontalScrollBar().sizeHint().height() + 6
+            for section, row_height, content_height in (
+                    (self.resume_section, self.cards[0].height() + history_bar,
+                     self.card_row.minimumSize().height() + history_bar),
+                    (self.favorites_section, self.shelf.gridSize().height() + favorite_bar + 4,
+                     self.shelf.height())):
                 if not section.isHidden():
                     layout = section.layout()
                     margins = layout.contentsMargins()
                     chrome = margins.top() + margins.bottom() + 2 * layout.spacing()
                     chrome += sum(layout.itemAt(i).sizeHint().height() for i in (0, 1))
-                    heights.append((chrome, content_height))
+                    heights.append((chrome + row_height, chrome + max(row_height, content_height)))
             if heights:
-                natural_height = max(chrome + content for chrome, content in heights)
-                minimum = min(shelf_budget, max(chrome for chrome, _ in heights) + 54)
-                self.featured_column.setFixedHeight(max(minimum, min(shelf_budget, natural_height + self.shelf_extra)))
+                minimum = max(row for row, _ in heights)
+                natural_height = max(content for _, content in heights)
+                height = max(minimum, min(shelf_budget, natural_height + self.shelf_extra))
+                self.visible_shelf_offset = height - natural_height
+                self.featured_column.setFixedHeight(height)
             self.library_page.layout().activate()
             self.fit_library_tiles()
             self.library_page.update()
@@ -2338,11 +2488,11 @@ class Room(QWidget):
             self.notice_box.deleteLater()
             self.notice_box = None
 
-    def notice(self, text, action=None, callback=None, top=False, timeout=6500, corner=False):
+    def notice(self, text, action=None, callback=None, top=False, timeout=6500, corner=False, recovery_actions=()):
         self.dismiss_notice()
         box = self.notice_box = QFrame(self)
         if (top or corner) and self.browser and self.browser.isVisible():
-            flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint) if action else (
+            flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint) if action or recovery_actions else (
                 Qt.WindowType.ToolTip | Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus)
             box.setWindowFlags(flags)
             box.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -2361,6 +2511,23 @@ class Room(QWidget):
             button.clicked.connect(self.dismiss_notice)
             button.clicked.connect(callback)
             layout.addWidget(button)
+        if recovery_actions:
+            label.setMaximumWidth(max(240, min(590, self.width() - 24)))
+            label.setWordWrap(True)
+            row = QHBoxLayout()
+            layout.addLayout(row)
+            box.recovery_buttons = []
+            box.recovery_index = None
+            for title, run in recovery_actions:
+                button = QPushButton(title)
+                button.clicked.connect(self.dismiss_notice)
+                button.clicked.connect(run)
+                row.addWidget(button)
+                box.recovery_buttons.append(button)
+            if self.launcher.joystick_manager.joystick:
+                hint = QLabel("↑  Choose an action")
+                hint.setStyleSheet("font-size:15px;padding:0px 5px;color:#b8cce0;")
+                layout.addWidget(hint)
         box.adjustSize()
         if corner:
             point = QPoint(max(0,self.width()-box.width()-24), max(0,self.height()-box.height()-24))
@@ -2370,6 +2537,44 @@ class Room(QWidget):
         box.show()
         box.raise_()
         QTimer.singleShot(timeout, lambda: self.dismiss_notice() if self.notice_box is box else None)
+
+    def recovery_key(self, key):
+        box = self.notice_box
+        buttons = getattr(box, "recovery_buttons", ())
+        if not buttons or not box.isVisible():
+            return False
+        index = box.recovery_index
+        if index is None and key != Qt.Key.Key_Up:
+            return False
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Space):
+            buttons[index].click()
+            return True
+        if key in (Qt.Key.Key_Escape, Qt.Key.Key_Down):
+            self.dismiss_notice()
+            return True
+        if key not in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up):
+            return False
+        if index is not None:
+            buttons[index].setStyleSheet("")
+        index = 0 if index is None else (index + int(key == Qt.Key.Key_Right) - int(key == Qt.Key.Key_Left)) % len(buttons)
+        box.recovery_index = index
+        buttons[index].setStyleSheet("border:2px solid #a7daff;background:#345472;")
+        return True
+
+    def caption_recovery(self, menu_open=False):
+        if menu_open:
+            text = "Choose a track in the subtitles menu."
+            actions = (("Open subtitles", self.open_subtitles_menu),)
+        else:
+            text = "Use the player’s CC control or try another provider."
+            actions = (("Try another provider", self.choose_from_page),)
+        self.notice(text, top=True, timeout=8500, recovery_actions=actions)
+
+    def open_subtitles_menu(self):
+        if self.browser and self.browser.isVisible():
+            if hasattr(self.browser, "restore_player_focus"):
+                self.browser.restore_player_focus()
+            self.browser_script("window.__channelroomOpenCaptions?.()")
 
     def home(self):
         if self.player_state is not None:self.player_fullscreen(False)
@@ -2428,6 +2633,17 @@ class Room(QWidget):
 
     def make_resume_card(self):
         button = QPushButton()
+        button.setObjectName("resumeCard")
+        button.setProperty("tileGlow", self.launcher.config_data.get("tile_glow", True))
+        button.setStyleSheet("""
+            QPushButton#resumeCard {
+                background:#0d1a2a; border:3px solid #24374b; border-radius:11px; padding:0;
+            }
+            QPushButton#resumeCard:hover {background:#13263a; border-color:#50728f;}
+            QPushButton#resumeCard:focus {background:#122439; border-color:#add9ff;}
+            QPushButton#resumeCard[tileGlow="true"]:focus {background:#142c44; border-color:#49baff;}
+            QLabel {background:transparent; border:0; padding:0;}
+        """)
         self.card_row.addWidget(button, 0, len(self.cards))
         button.installEventFilter(self)
         button.clicked.connect(self.launcher.sound_manager.select)
@@ -2438,24 +2654,32 @@ class Room(QWidget):
         card = QVBoxLayout(button)
         card.setContentsMargins(8,6,8,6)
         card.setSpacing(2)
-        button.image = QLabel()
-        button.image.setMinimumSize(1, 1)
-        button.image.setScaledContents(False)
-        from PyQt6.QtWidgets import QSizePolicy
-        button.image.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        button.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        button.image = ResumeArtwork()
         button.caption = QLabel()
+        button.episode = QLabel()
+        button.provider = QLabel()
         button.time = QLabel()
-        button.caption.setStyleSheet("font:600 18px 'Segoe UI'")
-        button.time.setStyleSheet("font:15px 'Segoe UI'; color:#c5cfdf")
+        button.time.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        button.provider.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         button.bar = QProgressBar()
         button.bar.setRange(0,1000)
         button.bar.setTextVisible(False)
-        button.bar.setFixedHeight(5)
-        button.bar.setStyleSheet("QProgressBar {background:#384050;border:0} QProgressBar::chunk {background:#cdd0d6}")
-        for child in (button.image,button.caption,button.time,button.bar):
+        button.bar.setFixedHeight(6)
+        button.bar.setStyleSheet("QProgressBar {background:#30445a;border:0;border-radius:3px}"
+                                 "QProgressBar::chunk {background:#29b7fa;border-radius:3px}")
+        for child in (button.caption, button.episode, button.provider, button.time):
+            child.setTextFormat(Qt.TextFormat.PlainText)
+        for child in (button.image, button.caption, button.episode, button.provider, button.time, button.bar):
             child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        for child in (button.image, button.caption, button.episode):
             card.addWidget(child)
+        card.addSpacing(1)
+        metadata = button.metadata = QHBoxLayout()
+        metadata.setSpacing(7)
+        metadata.addWidget(button.provider, 1)
+        metadata.addWidget(button.time)
+        card.addLayout(metadata)
+        card.addWidget(button.bar)
         button.mark = {}
         self.cards.append(button)
         return button
@@ -2804,8 +3028,12 @@ class Room(QWidget):
                 self.browser.command(11, json.dumps(dict(type=event_type, key="Enter", code="Enter",
                     windowsVirtualKeyCode=13, **({"text": "\r"} if event_type == "char" else {}))))
         elif state == "unavailable" and len(pending) == 4:
-            self.notice("Couldn’t find this provider’s search box.", "Copy title",
-                        lambda: QApplication.clipboard().setText(title), top=True)
+            recovery = self.recovery
+            self.notice("Couldn’t find this provider’s search box.", top=True, timeout=9500, recovery_actions=(
+                ("Copy title", lambda: QApplication.clipboard().setText(title)),
+                ("Try another provider", lambda: self.try_provider(self.last_page,
+                    recovery["title"] if recovery else title, tried=recovery["tried"] if recovery else None)),
+            ))
 
     def offer_provider_episode(self, request, page, address):
         hint = self.provider_episode_hint
@@ -3019,7 +3247,9 @@ class Room(QWidget):
             return
         tried = recovery["tried"] | {recovery["key"]}
         self.recovery = None
-        self.try_provider(address,recovery["title"],recovery["mark"],tried)
+        self.notice("This provider couldn’t open the page.", top=True, timeout=9500, recovery_actions=(
+            ("Try another provider", lambda: self.try_provider(address, recovery["title"], recovery["mark"], tried)),
+        ))
 
     def launch_provider(self,address,title,mark,tried,search=None,*,episode=None,from_list=False):
         panel = self.launcher.joystick_manager.keyboard_panel
@@ -3055,8 +3285,8 @@ class Room(QWidget):
         width, height = base.width(), base.height()
         rows = min(len(records), self.history_rows.currentIndex() + 1)
         if rows == 2:
-            height = (height - self.card_row.verticalSpacing()) // 2
-            width = max(92, round((height - 43) * 16 / 9) + 12)
+            width = min(width, max(175, round(width * .52)))
+            height = max(122, round(width * .36) + 54)
         while len(self.cards) < len(records):
             self.make_resume_card()
         for index, (button, mark) in enumerate(zip(self.cards, records)):
@@ -3064,35 +3294,72 @@ class Room(QWidget):
             if self.card_row.itemAtPosition(*position) is None or self.card_row.itemAtPosition(*position).widget() is not button:
                 self.card_row.addWidget(button, *position)
             button.show()
-            if button is self.resume or button.mark != mark or button.size() != QSize(width,height) or getattr(button,"compact",None) != (rows == 2):
+            provider = QUrl(mark["key"]).host().lower().removeprefix("www.")
+            provider = self.resume_providers.get(provider, provider)
+            if (button is self.resume or button.mark != mark or button.size() != QSize(width,height)
+                    or getattr(button,"compact",None) != (rows == 2) or getattr(button,"provider_name",None) != provider):
                 button.mark = mark
                 button.compact = rows == 2
+                button.provider_name = provider
                 card = button.layout()
-                card.setContentsMargins(6,2,6,2) if button.compact else card.setContentsMargins(8,6,8,6)
-                button.caption.setStyleSheet("font:600 14px 'Segoe UI'" if button.compact else "font:600 18px 'Segoe UI'")
-                button.time.setStyleSheet("font:12px 'Segoe UI';color:#c5cfdf" if button.compact else "font:15px 'Segoe UI';color:#c5cfdf")
+                card.setContentsMargins(7,6,7,6) if button.compact else card.setContentsMargins(9,8,9,8)
+                title_pixels = max(14, min(18, width // 16)) if button.compact else max(16, min(24, width // 17))
+                meta_pixels = max(11, min(13, width // 19)) if button.compact else max(12, min(16, width // 26))
+                title_font = QFont("Segoe UI")
+                title_font.setPixelSize(title_pixels)
+                title_font.setWeight(QFont.Weight.DemiBold)
+                button.caption.setFont(title_font)
+                meta_font = QFont("Segoe UI")
+                meta_font.setPixelSize(meta_pixels)
+                for label, color in ((button.episode, "#e4eefb"), (button.provider, "#bdd1e6"), (button.time, "#edf7ff")):
+                    label.setFont(meta_font)
+                    label.setStyleSheet(f"color:{color};")
                 button.setFixedSize(width, height)
                 self.draw_resume_card(button, mark)
 
     def draw_resume_card(self, button, mark):
         address = mark["key"]
         url = QUrl(address)
-        detail = (mark.get("title") if not generic_title(mark.get("title", "")) else "") or (url.host() + url.path().rstrip("/"))
-        label = button.caption.fontMetrics().elidedText(detail, Qt.TextElideMode.ElideRight, button.width()-20)
-        progress = mark
-        button.bar.setVisible(bool(progress))
-        if progress:
-            position, duration = progress["position"], progress["duration"]
-            button.bar.setValue(round(1000*position/duration))
-            def timestamp(seconds):
-                minutes, sec = divmod(int(seconds),60)
-                hours, minutes = divmod(minutes,60)
-                return f"{hours}:{minutes:02d}:{sec:02d}" if hours else f"{minutes}:{sec:02d}"
-            button.time.setText(f"{timestamp(position)} / {timestamp(duration)}  ·  {url.host()}")
-        button.caption.setTextFormat(Qt.TextFormat.PlainText)
-        button.caption.setText(label)
-        button.setToolTip(detail + "\n" + address)
-        button.setAccessibleName("Continue watching: " + detail)
+        saved_title = provider_search_title(mark.get("title"))
+        catalog = self.catalog_links.get(provider_backup.page_key(address), "") if url.isValid() else ""
+        title, episode = watching_title(address, saved_title, catalog)
+        title = title or url.host() + url.path().rstrip("/") or address
+        card = button.layout()
+        margins = card.contentsMargins()
+        width = max(1, button.width() - margins.left() - margins.right() - 6)
+        label = QTextLayout(title, button.caption.font())
+        wrap = QTextOption()
+        wrap.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        label.setTextOption(wrap)
+        label.beginLayout()
+        first = label.createLine()
+        first.setLineWidth(width)
+        text_units = title.encode("utf-16-le", errors="surrogatepass")
+        prefix = text_units[:first.textLength() * 2].decode("utf-16-le", errors="surrogatepass")
+        split = len(prefix)
+        label.endLayout()
+        title_lines = prefix.rstrip()
+        if split < len(title):
+            title_lines += "\n" + button.caption.fontMetrics().elidedText(title[split:].lstrip(), Qt.TextElideMode.ElideRight, width)
+        button.caption.setText(title_lines)
+        button.episode.setText(button.episode.fontMetrics().elidedText(episode, Qt.TextElideMode.ElideRight, width))
+        button.episode.setVisible(bool(episode))
+        position, duration = mark["position"], mark["duration"]
+        button.bar.setValue(round(1000 * min(position, duration) / duration))
+
+        def timestamp(seconds):
+            minutes, sec = divmod(int(seconds), 60)
+            hours, minutes = divmod(minutes, 60)
+            return f"{hours}:{minutes:02d}:{sec:02d}" if hours else f"{minutes}:{sec:02d}"
+
+        time = f"{timestamp(position)} / {timestamp(duration)}"
+        button.time.setText(time)
+        provider_width = max(1, width - button.time.fontMetrics().horizontalAdvance(time) - button.metadata.spacing())
+        provider = button.provider_name
+        button.provider.setText(button.provider.fontMetrics().elidedText(provider, Qt.TextElideMode.ElideRight, provider_width))
+        info = "\n".join(part for part in (title, episode, f"{provider} · {time}", address) if part)
+        button.setToolTip(info)
+        button.setAccessibleName("Continue watching: " + ", ".join(part for part in (title, episode, provider, time) if part))
         art = cache_path(self.data/"custom-art", address)
         if not art.exists():
             art = cache_path(self.resume_frames, address)
@@ -3101,11 +3368,7 @@ class Room(QWidget):
             candidates = [cache_path(folder, address) for folder in (self.artdir,self.assets/"site-covers")
                           for address in (root,root+"/")]
             art = next((path for path in candidates if path.exists()), self.assets/"icons"/"channelroom.png")
-        image_height = max(1, button.height() - (43 if getattr(button,"compact",False) else 62))
-        if art == self.assets/"icons"/"channelroom.png":
-            image_height = min(image_height, 100)
-        button.image.setPixmap(QPixmap(str(art)).scaled(button.width()-20, image_height,
-            Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        button.image.set_artwork(art, contain=art == self.assets/"icons"/"channelroom.png")
 
     def resume_message(self):
         mark = self.resume_request or {}
@@ -3198,6 +3461,8 @@ class Room(QWidget):
 
     def page_changed(self, url):
         if url.toString() != self.last_page:
+            if getattr(self.notice_box, "recovery_buttons", None):
+                self.dismiss_notice()
             if self.player_state is not None:
                 self.exit_playback_fullscreen()
             self.current_media_page = None

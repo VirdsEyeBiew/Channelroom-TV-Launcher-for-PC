@@ -19,7 +19,7 @@ from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PyQt6.QtWidgets import QInputDialog, QMessageBox, QProgressDialog
 from .styles import Styles
 
-VERSION = "1.1.29"
+VERSION = "1.1.32"
 UPDATE_INTERVAL_SECONDS = 12 * 60 * 60
 REPOSITORY = "VirdsEyeBiew/Channelroom-TV-Launcher-for-PC"
 DEFAULTS = """# Edit in Settings > Config. Save to apply changes.

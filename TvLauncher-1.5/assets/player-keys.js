@@ -530,7 +530,18 @@ async function channelroomSelectGroupedCaptions(panel) {
     return "manual";
 }
 
-async function channelroomFlyStreamCaptions(video) {
+function channelroomFocusSubtitles(panel) {
+    const target = [...panel.querySelectorAll(channelroomCaptionChoices)].find(element => {
+        const label = channelroomLabel(element);
+        return channelroomUsable(element) && !element.querySelector(channelroomCaptionChoices) && label
+            && !channelroomCaptionOff.test(label)
+            && !/^(?:close|back|style|speed|timing|upload|subtitles?|captions?)\b|^[+-]?\d+(?:\.\d+)?\s*s?$/i.test(label);
+    });
+    target?.focus({preventScroll: true});
+    return "manual";
+}
+
+async function channelroomFlyStreamCaptions(video, manual = false) {
     const drawer = () => [...document.querySelectorAll('[aria-label="Playback settings" i]')]
         .find(panel => !panel.matches("button,[role=button]") && channelroomUsable(panel));
     if (!drawer()) {
@@ -544,7 +555,7 @@ async function channelroomFlyStreamCaptions(video) {
     let openedSubtitles = false;
     for (let attempt = 0; attempt < 16; attempt++) {
         const panel = channelroomGroupedCaptionPanel();
-        if (panel) return channelroomSelectGroupedCaptions(panel);
+        if (panel) return manual ? channelroomFocusSubtitles(panel) : channelroomSelectGroupedCaptions(panel);
         const settings = drawer();
         if (!openedSubtitles && settings) {
             const subtitles = [...settings.querySelectorAll("button,[role=button]")].find(button =>
@@ -560,23 +571,23 @@ async function channelroomFlyStreamCaptions(video) {
     return openedSubtitles ? "manual" : false;
 }
 
-async function channelroomSelectCaptions(video, retry = true) {
+async function channelroomSelectCaptions(video, retry = true, manual = false) {
     const openPanel = channelroomGroupedCaptionPanel();
-    if (openPanel) return channelroomSelectGroupedCaptions(openPanel);
+    if (openPanel) return manual ? channelroomFocusSubtitles(openPanel) : channelroomSelectGroupedCaptions(openPanel);
 
     const tracks = [...video.textTracks].filter(track => ["captions", "subtitles"].includes(track.kind));
-    if (tracks.length) {
+    if (tracks.length && !manual) {
         const selected = tracks.some(track => track.mode === "showing");
         tracks.forEach((track, index) => { track.mode = !selected && index === 0 ? "showing" : "disabled"; });
         return true;
     }
     if (retry && location.hostname.replace(/^www\./, "") === "flystream.net") {
-        const result = await channelroomFlyStreamCaptions(video);
+        const result = await channelroomFlyStreamCaptions(video, manual);
         if (result) return result;
     }
 
     const player = video.closest('video-js,.video-js,.plyr,.jwplayer,.html5-video-player,[data-player]');
-    if (player?.matches(".jwplayer") && player.id && typeof window.jwplayer === "function") {
+    if (!manual && player?.matches(".jwplayer") && player.id && typeof window.jwplayer === "function") {
         const jw = window.jwplayer(player.id);
         const available = jw?.getCaptionsList?.() || [];
         const first = available.findIndex(track => track.label && !channelroomCaptionOff.test(track.label));
@@ -588,6 +599,10 @@ async function channelroomSelectCaptions(video, retry = true) {
     const selector = player && [...player.querySelectorAll("select")].find(element =>
         channelroomUsable(element) && channelroomCaptionLabel.test(channelroomLabel(element)));
     if (selector) {
+        if (manual) {
+            selector.focus({preventScroll:true});
+            return "manual";
+        }
         const first = [...selector.options].find(option => !option.disabled && option.value
             && !channelroomCaptionOff.test(option.text));
         if (!first) return false;
@@ -618,7 +633,7 @@ async function channelroomSelectCaptions(video, retry = true) {
     if (!control) {
         if (!retry) return false;
         await channelroomPause(500);
-        return video.isConnected && channelroomSelectCaptions(video, false);
+        return video.isConnected && channelroomSelectCaptions(video, false, manual);
     }
     const items = '[role="menuitemradio"],[role="menuitemcheckbox"],[role="menuitem"],[role="option"],[data-language],.vjs-menu-item,.jw-settings-content-item'
         + (settings ? ",button,[role=button]" : "");
@@ -629,6 +644,10 @@ async function channelroomSelectCaptions(video, retry = true) {
         channelroomUsable(element) && channelroomCaptionLabel.test(channelroomLabel(element))
         && !element.querySelector(channelroomCaptionChoices));
     const priorCaptionButtons = new Set(settings ? visibleCaptionButtons() : []);
+    if (manual && control.classList.contains("ytp-subtitles-button")) {
+        control.focus({preventScroll:true});
+        return "manual";
+    }
     if (!alreadyOpen) control.click();
     if (control.classList.contains("ytp-subtitles-button")) return true;
     let needsSubmenu = !!settings;
@@ -637,7 +656,7 @@ async function channelroomSelectCaptions(video, retry = true) {
     for (let attempt = 0; attempt < 12; attempt++) {
         await channelroomPause(80);
         const panel = channelroomGroupedCaptionPanel();
-        if (panel) return channelroomSelectGroupedCaptions(panel);
+        if (panel) return manual ? channelroomFocusSubtitles(panel) : channelroomSelectGroupedCaptions(panel);
         const id = menuControl.getAttribute("aria-controls") || control.getAttribute("aria-controls");
         const menu = id && document.getElementById(id);
         const activeMenu = menu && channelroomUsable(menu) ? menu : null;
@@ -661,6 +680,10 @@ async function channelroomSelectCaptions(video, retry = true) {
                 && !/^[+-]?\d+(?:\.\d+)?\s*s$/i.test(label);
         });
         if (first) {
+            if (manual) {
+                first.focus({preventScroll:true});
+                return "manual";
+            }
             first.click();
             return true;
         }
@@ -697,33 +720,38 @@ async function channelroomSelectCaptions(video, retry = true) {
         } else {
             if (pending?.request !== request) return;
             clearTimeout(timeout);
+            const manual = pending.manual;
             pending = null;
             busy = false;
-            if (available === "manual") window.chrome?.webview?.postMessage({channelroomCaptionsManual: location.href});
+            if (manual) {
+                if (!available) window.chrome?.webview?.postMessage({channelroomCaptionsMenuUnavailable: location.href});
+            } else if (available === "manual") window.chrome?.webview?.postMessage({channelroomCaptionsManual: location.href});
             else if (!available) window.chrome?.webview?.postMessage({channelroomCaptionsUnavailable: location.href});
         }
     };
-    const apply = request => {
+    const apply = (request, manual) => {
         const video = probe?.request === request && probe.video;
         if (!video?.isConnected) return announce(request, false);
-        channelroomSelectCaptions(video).then(available => announce(request, available),
+        channelroomSelectCaptions(video, true, manual).then(available => announce(request, available),
             () => announce(request, false));
     };
-    window.__channelroomToggleCaptions = () => {
+    function requestCaptions(manual) {
         if (window !== top || busy) return;
         busy = true;
         const request = crypto.randomUUID?.() || String(Math.random());
         const local = inspect(request);
-        pending = {request, best: local ? {...local, source: window} : null};
+        pending = {request, manual, best: local ? {...local, source: window} : null};
         setTimeout(() => {
             const best = pending.best;
             if (!best) return announce(request, false);
             pending.dispatched = true;
             timeout = setTimeout(() => announce(request, false), 4500);
-            if (best.source === window) apply(request);
-            else best.source.postMessage({channel, request, type: "apply"}, "*");
+            if (best.source === window) apply(request, manual);
+            else best.source.postMessage({channel, request, type: "apply", manual}, "*");
         }, visibleFrames().length ? 180 : 0);
-    };
+    }
+    window.__channelroomToggleCaptions = () => requestCaptions(false);
+    window.__channelroomOpenCaptions = () => requestCaptions(true);
     addEventListener("message", event => {
         const data = event.data;
         if (data?.channel !== channel || typeof data.request !== "string") return;
@@ -731,7 +759,7 @@ async function channelroomSelectCaptions(video, retry = true) {
             const candidate = inspect(data.request);
             if (candidate) top.postMessage({channel, request: data.request, type: "candidate", ...candidate}, "*");
         } else if (window !== top && event.source === top && data.type === "apply") {
-            apply(data.request);
+            apply(data.request, data.manual === true);
         } else if (window === top && pending?.request === data.request) {
             if (!pending.dispatched && data.type === "candidate" && Number.isFinite(data.area) && data.area > 0) {
                 const {best} = pending;

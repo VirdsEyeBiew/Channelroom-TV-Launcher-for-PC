@@ -1136,6 +1136,15 @@ class JoystickManager:
                 if QApplication.activePopupWidget() is popup:
                     QApplication.sendEvent(receiver, QKeyEvent(kind, key, Qt.KeyboardModifier.NoModifier))
             return
+        if not modal and not self.parent.settings_menu.is_open and room.recovery_key(key):
+            return
+        if not modal and room.stack.currentWidget() is room.watchlists and room.watchlists.undo_button.isVisible():
+            if key == Qt.Key.Key_Up and target is not room.watchlists.undo_button:
+                room.watchlists.undo_button.setFocus()
+                return
+            if key == Qt.Key.Key_Down and target is room.watchlists.undo_button:
+                room.watchlists.query.setFocus()
+                return
         if modal and modal.property("tvSetup"):
             controls = [button for button in modal.findChildren(QPushButton) if button.isVisible()]
             index = controls.index(target) if target in controls else 0

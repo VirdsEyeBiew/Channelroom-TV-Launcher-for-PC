@@ -216,9 +216,14 @@ class EdgePlayer(QWidget):
                 elif isinstance(message, dict) and "channelroomProgress" in message:
                     self.room.record_progress(message["channelroomProgress"])
                 elif isinstance(message, dict) and message.get("channelroomCaptionsUnavailable") == self.room.last_page:
-                    self.room.notice("Use the site’s CC or Subtitles control to choose a track", top=True, timeout=2400)
+                    if self.isVisible():
+                        self.room.caption_recovery()
                 elif isinstance(message, dict) and message.get("channelroomCaptionsManual") == self.room.last_page:
-                    self.room.notice("Choose a track in the open subtitles menu", top=True, timeout=2400)
+                    if self.isVisible():
+                        self.room.caption_recovery(menu_open=True)
+                elif isinstance(message, dict) and message.get("channelroomCaptionsMenuUnavailable") == self.room.last_page:
+                    if self.isVisible():
+                        self.room.notice("Use the player’s CC control to open subtitles.", top=True, timeout=4200)
                 elif isinstance(message, dict) and message.get("channelroomSearchField") is True:
                     if self.room.provider_search_running():
                         return 0
